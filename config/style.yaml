@@ -1,16 +1,24 @@
 positive_suffix: >
-  photorealistic, natural skin texture, japanese setting, vertical composition,
-  shot on 50mm, soft indoor light
+  photorealistic, raw candid photo, natural skin texture, authentic fabric tension,
+  shot on 50mm lens, realistic indoor lighting
+
 positive_guard: >
-  no blush, even skin tone, single subject focus
+  no blush, even skin tone, five distinct fingers, separated digits
+
 default_ng:
   - blush
+  - rosy cheeks
   - mannequin
   - watermark
-  - text
+  - text overlay
   - extra limbs
   - fused fingers
+  - cartoon
+  - anime
+
 camera_rules:
-  paizuri: "high angle, looking down at chest"
-  contact: "side close-up, perpendicular to contact point"
-  hole: "true side view, chest height"
+  paizuri: "high angle POV, looking down at chest"
+  contact: "true side view close-up, perpendicular to contact point"
+  hole: "side close-up at chest height, clear view of fabric opening"
+  public: "medium shot showing surrounding crowd and notice sign"
+  squat: "low angle side view, clear lower-body geometry"
