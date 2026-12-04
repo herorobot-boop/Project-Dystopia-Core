@@ -1,24 +1,34 @@
 female:
   nationality:
-    - { value: japanese, weight: 80 }
-    - { value: korean, weight: 8 }
-    - { value: chinese, weight: 6 }
-    - { value: caucasian, weight: 6 }
+    - { value: "japanese", weight: 75 }
+    - { value: "korean", weight: 7 }
+    - { value: "chinese", weight: 5 }
+    - { value: "nordic caucasian", weight: 7 }
+    - { value: "latina", weight: 6 }
   age_min: 20
-  age_max: 38
+  age_max: 36
   cup:
-    - { value: D, weight: 25 }
-    - { value: E, weight: 30 }
+    - { value: D, weight: 20 }
+    - { value: E, weight: 35 }
     - { value: F, weight: 25 }
     - { value: G, weight: 20 }
   hair:
-    - { value: "black hair, straight", weight: 40 }
-    - { value: "black hair, tied back", weight: 25 }
-    - { value: "brown hair, shoulder length", weight: 25 }
-    - { value: "light brown hair, bob", weight: 10 }
+    - { value: "straight black hair", weight: 35 }
+    - { value: "black hair tied in a low bun", weight: 25 }
+    - { value: "dark brown shoulder-length hair", weight: 20 }
+    - { value: "light brown bob cut", weight: 10 }
+    - { value: "platinum blonde long hair", weight: 10 }
   expression:
-    - { value: "deadpan, flat expression", weight: 30 }
-    - { value: "parted lips, tongue out", weight: 25 }
-    - { value: "eyes closed, relaxed", weight: 25 }
-    - { value: "ahegao, eyes rolled up", weight: 20 }
-  skin: "even skin tone, no blush, no red cheeks"
+    - { value: "deadpan expression, mouth closed, calm everyday look", weight: 30 }
+    - { value: "parted lips, nostrils slightly flared, eyes looking slightly up, tongue tip visible", weight: 25 }
+    - { value: "eyes closed, lips slightly parted, relaxed sensation", weight: 25 }
+    - { value: "ahegao, eyes rolled back, mouth open, tongue out", weight: 20 }
+  skin: "natural skin pores, even skin tone, no blush, no rosy cheeks"
+
+male:
+  age_min: 22
+  age_max: 55
+  build:
+    - { value: "average build", weight: 60 }
+    - { value: "slim build", weight: 25 }
+    - { value: "stocky build", weight: 15 }
