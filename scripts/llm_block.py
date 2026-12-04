@@ -1,22 +1,30 @@
 #!/usr/bin/env python3
-"""日本語1行 → ローカルLLM → YAML → build。"""
+"""日本語1行 → ローカルLLM → 女優抽選(cast.yaml) → YAML → build。"""
 import argparse
 import os
+import random
 import re
 import subprocess
 import sys
 import time
 from pathlib import Path
-
 import requests
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 SYS = ROOT / "config" / "llm_system.txt"
+CAST_CONF = ROOT / "config" / "cast.yaml"
 SCEN = ROOT / "data" / "scenarios"
 LLM_PORTS = [os.environ["LLM_PORT"]] if os.environ.get("LLM_PORT") else ["8000", "8001"]
 GUARD = "no blush, even skin tone"
 LIMIT = 880
+
+CUP_MAP = {
+    "D": "medium-large breasts, D cup",
+    "E": "large breasts, E cup",
+    "F": "very large breasts, F cup",
+    "G": "huge breasts, G cup",
+}
 
 
 def _live_port() -> str | None:
@@ -44,19 +52,46 @@ def ensure_llm() -> str | None:
     return None
 
 
+def roll_cast_string() -> str:
+    if not CAST_CONF.exists():
+        return "japanese woman, 24 years old, large breasts, black hair, deadpan, flat expression, even skin tone, no blush"
+    conf = yaml.safe_load(CAST_CONF.read_text(encoding="utf-8")) or {}
+    female = conf.get("female", {})
+
+    def pick(entries, default_val):
+        if not entries:
+            return default_val
+        vals = [str(e["value"]) for e in entries]
+        weights = [int(e.get("weight", 1)) for e in entries]
+        return random.choices(vals, weights=weights, k=1)[0]
+
+    nat = pick(female.get("nationality"), "japanese")
+    age = random.randint(int(female.get("age_min", 20)), int(female.get("age_max", 38)))
+    cup_raw = pick(female.get("cup"), "E")
+    cup_tag = CUP_MAP.get(cup_raw, f"large breasts, {cup_raw} cup")
+    hair = pick(female.get("hair"), "black hair")
+    expr = pick(female.get("expression"), "deadpan, flat expression")
+    skin = str(female.get("skin", "even skin tone, no blush")).strip()
+    return f"{nat} woman, {age} years old, {cup_tag}, {hair}, {expr}, {skin}"
+
+
 def clean(text: str) -> str:
+    # 1. <think>...</think> の思考ブロックを中身ごと完全に削除
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S | re.I)
+    if "<think>" in text.lower():
+        text = re.split(r"<think>", text, flags=re.I)[0]
     text = re.sub(r"```.*?```", "", text, flags=re.S)
     text = re.sub(r"<[^>]+>", "", text)
-    text = text.replace("\n", " ")
+    text = text.replace("\n", ",")
     tags = []
     for t in text.split(","):
-        t = t.strip(" .。、")
-        if not t or len(t) > 60:
+        t = " ".join(t.strip(" .。、\"'*-").split())
+        if not t or len(t) > 65:
             continue
-        if not re.fullmatch(r"[A-Za-z0-9 \-_']+", t):
+        if not re.fullmatch(r"[A-Za-z0-9 \-_'/()]+", t):
             continue
         tags.append(t)
-    return ", ".join(list(dict.fromkeys(tags))[:40])
+    return ", ".join(list(dict.fromkeys(tags))[:45])
 
 
 def main() -> int:
@@ -74,15 +109,15 @@ def main() -> int:
     if not port:
         print("LLM起動失敗")
         return 1
-    llm_url = f"http://127.0.0.1:{port}/v1/chat/completions"
 
+    llm_url = f"http://127.0.0.1:{port}/v1/chat/completions"
     body = {
         "messages": [
             {"role": "system", "content": SYS.read_text(encoding="utf-8")},
             {"role": "user", "content": a.situation},
         ],
         "temperature": 0.35,
-        "max_tokens": 200,
+        "max_tokens": 600,
     }
     try:
         r = requests.post(llm_url, json=body, timeout=300)
@@ -93,32 +128,46 @@ def main() -> int:
         return 1
 
     prompt = clean(raw)
-    if "no blush" not in prompt:
-        prompt = f"{prompt}, {GUARD}"
+    if "no blush" not in prompt.lower():
+        prompt = f"{prompt}, {GUARD}" if prompt else GUARD
     if len(prompt) > LIMIT:
         cut = prompt[:LIMIT]
         prompt = cut.rsplit(",", 1)[0] if "," in cut else cut
     if len(prompt) < 20:
-        print("短すぎる:", raw[:200])
+        print("生成タグが短すぎます（生出力）:", raw[:300])
         return 1
-    print("--- タグ ---")
+
+    cast_line = roll_cast_string()
+    print("--- 抽選キャスト ---")
+    print(cast_line)
+    print("--- 生成タグ ---")
     print(prompt)
 
-    subprocess.run([sys.executable, str(ROOT / "scripts" / "new_scenario.py"),
-                    "--engine", a.engine, "--place", a.place, "--title", a.title],
-                   check=True)
-    slug = re.sub(r"[^a-z0-9]+", "_", a.place.lower()).strip("_")[:30]
+    subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "new_scenario.py"),
+            "--engine", a.engine,
+            "--place", a.place,
+            "--title", a.title,
+        ],
+        check=True,
+    )
+    slug = re.sub(r"[^a-z0-9]+", "_", a.place.lower()).strip("_")[:30] or "place"
     hits = sorted((SCEN / f"{a.engine.lower()}_{slug}").glob("*.yaml"))
     if not hits:
         print(f"YAMLが見つからない: {a.engine.lower()}_{slug}/*.yaml")
         return 1
-    target = hits[-1]
 
+    target = hits[-1]
     data = yaml.safe_load(target.read_text(encoding="utf-8"))
+    data.setdefault("cast", {})["cast_note"] = cast_line
     data["prompt_seed"] = prompt
     data["notes"] = a.situation
-    target.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
-                      encoding="utf-8")
+    target.write_text(
+        yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
     print("--- 書き込み ---")
     print(target.relative_to(ROOT))
 
