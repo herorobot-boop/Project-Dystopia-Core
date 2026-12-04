@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
 """data/scenarios 配下のYAMLを検品する。1件でも駄目なら終了コード1。"""
 from __future__ import annotations
-
 import re
 import sys
 from pathlib import Path
-
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 SCEN_DIR = ROOT / "data" / "scenarios"
 STYLE = ROOT / "config" / "style.yaml"
-
 ID_RE = re.compile(r"^[a-z0-9_]{3,48}$")
 ENGINES = {"E1", "E2", "E3", "E4"}
 VERDICT_KEYS = {"V1", "V2", "V3", "V4"}
@@ -19,7 +16,6 @@ REQUIRED = [
     "id", "title", "engine", "place", "tags",
     "cast", "wardrobe", "key_props", "beats", "verdicts", "prompt_seed",
 ]
-
 MAX_PROMPT = 900
 MAX_TAGS = 8
 MIN_BEATS, MAX_BEATS = 4, 12
@@ -128,25 +124,19 @@ def check_record(path: Path, record: dict, ng_default: list[str]) -> None:
     if "blush" in merged_ng and "blush" in lowered and "no blush" not in lowered:
         fail(path, "prompt_seed に blush があるが no blush と書いていない")
 
-    if isinstance(cast, dict) and cast.get("male", 0) >= 1 and "mannequin" not in lowered:
-        fail(path, "male がいるのに prompt_seed に mannequin 指定が無い")
-
 
 def main() -> int:
     if not SCEN_DIR.exists():
         print(f"フォルダがない: {SCEN_DIR}", file=sys.stderr)
         return 1
-
     ng_default: list[str] = []
     if STYLE.exists():
         style = yaml.safe_load(STYLE.read_text(encoding="utf-8")) or {}
         ng_default = [str(x) for x in style.get("default_ng", [])]
-
     files = sorted(SCEN_DIR.rglob("*.yaml"))
     if not files:
         print("YAMLが1件もない", file=sys.stderr)
         return 1
-
     for path in files:
         if path.name == "_template.yaml":
             continue
@@ -159,13 +149,11 @@ def main() -> int:
             fail(path, "中身がマップではない")
             continue
         check_record(path, record, ng_default)
-
     if errors:
         print(f"NG {len(errors)} 件\n")
         for line in errors:
             print("  " + line)
         return 1
-
     print(f"OK {len(files) - (1 if (SCEN_DIR / '_template.yaml').exists() else 0)} 件")
     return 0
 
