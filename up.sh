@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 ROOT=/workspace/Project-Dystopia-Core
-[ -d "$ROOT" ] || git clone https://github.com/herorobot-boop/Project-Dystopia-Core.git "$ROOT"
+[ -d "$ROOT/.git" ] && git -C "$ROOT" pull --ff-only || git clone [https://github.com/herorobot-boop/Project-Dystopia-Core.git](https://github.com/herorobot-boop/Project-Dystopia-Core.git) "$ROOT"
 cd "$ROOT" 2>/dev/null || { echo "❌ $ROOT が無い"; exit 1; }
 PY=/usr/local/bin/python3
 mkdir -p out/raw out/ref
