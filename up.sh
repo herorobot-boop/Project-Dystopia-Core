@@ -8,7 +8,14 @@ elif [ ! -d "$ROOT" ]; then
 fi
 cd "$ROOT" 2>/dev/null || { echo "❌ $ROOT が無い"; exit 1; }
 PY=/usr/local/bin/python3
+[ -x "$PY" ] || PY=$(command -v python3)
 mkdir -p out/raw out/ref data/stories dist/presets
+
+# 必須Pythonパッケージの先行確保（1/5でのimportエラー防止）
+if ! "$PY" -c "import yaml, requests, PIL" 2>/dev/null; then
+  "$PY" -m pip install -q pyyaml requests pillow 2>/dev/null \
+    || "$PY" -m pip install -q --break-system-packages pyyaml requests pillow
+fi
 
 echo "=== 1/5 台帳 → YAML ==="
 "$PY" scripts/import_tsv.py || exit 1
