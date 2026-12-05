@@ -6,9 +6,11 @@ import requests
 
 BASE = "http://127.0.0.1:8188"
 CKPT_DIR = Path("/workspace/ComfyUI/models/checkpoints")
-CKPTS = ("fluxed_up_13.1_fp8.safetensors",
-         "fluxed_up_5.1_fp8.safetensors",
-         "flux1-dev-fp8.safetensors")
+CKPTS = (
+    "fluxed_up_13.1_fp8.safetensors",
+    "fluxed_up_5.1_fp8.safetensors",
+    "flux1-dev-fp8.safetensors",
+)
 
 
 def _pick_ckpt() -> str:
@@ -30,23 +32,29 @@ NEEDED = {
     "CLIPTextEncode": ["clip", "text"],
     "EmptySD3LatentImage": ["width", "height", "batch_size"],
     "ImageScaleToTotalPixels": ["image", "upscale_method", "total_pixels"],
-    "KSampler": ["model", "positive", "negative", "latent_image", "seed", "steps",
-                 "cfg", "sampler_name", "scheduler", "denoise"],
-    "KSamplerAdvanced": ["model", "positive", "negative", "latent_image", "noise_seed",
-                         "steps", "cfg", "sampler_name", "scheduler", "start_at_step",
-                         "end_at_step", "add_noise", "return_with_leftover_noise"],
+    "KSampler": [
+        "model", "positive", "negative", "latent_image", "seed", "steps",
+        "cfg", "sampler_name", "scheduler", "denoise",
+    ],
+    "KSamplerAdvanced": [
+        "model", "positive", "negative", "latent_image", "noise_seed",
+        "steps", "cfg", "sampler_name", "scheduler", "start_at_step",
+        "end_at_step", "add_noise", "return_with_leftover_noise",
+    ],
     "VAEDecode": ["samples", "vae"],
     "VAEDecodeTiled": ["samples", "vae", "tile_size", "overlap"],
     "SaveImage": ["filename_prefix", "images"],
     "TextEncodeQwenImageEditPlus": ["clip", "prompt"],
     "Wan22ImageToVideoLatent": ["vae", "width", "height", "length", "batch_size", "start_image"],
-    "WanImageToVideo": ["positive", "negative", "vae", "clip_vision_output",
-                        "start_image", "width", "height", "length", "batch_size"],
+    "WanImageToVideo": [
+        "positive", "negative", "vae", "clip_vision_output",
+        "start_image", "width", "height", "length", "batch_size",
+    ],
     "ModelSamplingSD3": ["model", "shift"],
+    "ModelSamplingAuraFlow": ["model", "shift"],
     "VHS_VideoCombine": ["images", "frame_rate", "filename_prefix", "format", "save_output"],
 }
 
-# (ノード, フィールド) -> 必須ファイル
 FILES = {
     ("UNETLoader", "unet_name"): [
         "qwen_image_edit_2509_fp8_e4m3fn.safetensors",
@@ -80,6 +88,8 @@ OPTIONAL_FILES = {
         "wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors",
     ],
     ("LoraLoaderModelOnly", "lora_name"): [
+        "Qwen-Image-Edit-2509-Lightning-4steps-V1.0-bf16.safetensors",
+        "Hyper-FLUX.1-dev-8steps-lora.safetensors",
         "nsfw_qwen_21.safetensors",
         "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
         "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
@@ -138,7 +148,6 @@ check_files(OPTIONAL_FILES, False)
 
 if warn:
     print(f"⚠ 任意 {warn} 件（起動は可）")
-
 if bad:
     print(f"\n❌ 不整合 {bad} 件")
     sys.exit(1)
