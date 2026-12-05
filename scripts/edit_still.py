@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Qwen-Image-Edit でノーマスク差分編集。Positive/Negative分離でCFGを有効化。"""
+"""Qwen-Image-Edit でノーマスク差分編集。
+既定: Lightning 4-step 高速モード (CFG 1.0 / AuraFlow shift 3.0)
+--hq: 通常 20-step 高品質モード (CFG 2.5 / Positive・Negative分離)
+"""
 import argparse
 import sys
 import time
@@ -10,6 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _common as C
 
 KEEP = "Keep everything identical. "
+LIGHTNING_LORA = Path(
+    "/workspace/ComfyUI/models/loras/Qwen-Image-Edit-2509-Lightning-4steps-V1.0-bf16.safetensors"
+)
 
 
 def _pick_unet() -> str:
@@ -35,6 +41,7 @@ def main() -> int:
     ap.add_argument("instruction", nargs="?", default="")
     ap.add_argument("--lora", action="store_true")
     ap.add_argument("--lora-strength", type=float, default=0.55)
+    ap.add_argument("--hq", action="store_true", help="20step/CFG2.5の高品質モードで実行")
     ap.add_argument("--seed", type=int, default=-1)
     a = ap.parse_args()
 
@@ -56,6 +63,10 @@ def main() -> int:
         text = "remove all the clothes of the figure in the picture, " + text
 
     unet_name = _pick_unet()
+    use_fast = (not a.hq) and ("2509" in unet_name) and LIGHTNING_LORA.exists()
+    steps = 4 if use_fast else 20
+    cfg = 1.0 if use_fast else 2.5
+
     C.purge()
     name = C.upload(src)
     seed = a.seed if a.seed >= 0 else int(time.time() * 1000) % 10**9
@@ -99,40 +110,60 @@ def main() -> int:
             "class_type": "EmptySD3LatentImage",
             "inputs": {"width": w, "height": h, "batch_size": 1},
         },
-        "7": {
-            "class_type": "KSampler",
-            "inputs": {
-                "model": ["1", 0],
-                "positive": ["5", 0],
-                "negative": ["11", 0],
-                "latent_image": ["6", 0],
-                "seed": seed,
-                "steps": 20,
-                "cfg": 2.5,
-                "sampler_name": "euler",
-                "scheduler": "simple",
-                "denoise": 1.0,
-            },
-        },
-        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
-        "9": {
-            "class_type": "SaveImage",
-            "inputs": {"filename_prefix": "Tmp", "images": ["8", 0]},
-        },
     }
 
+    model_src = ["1", 0]
     if a.lora:
         wf["10"] = {
             "class_type": "LoraLoaderModelOnly",
             "inputs": {
-                "model": ["1", 0],
+                "model": model_src,
                 "lora_name": "remove-clothes.safetensors",
                 "strength_model": a.lora_strength,
             },
         }
-        wf["7"]["inputs"]["model"] = ["10", 0]
+        model_src = ["10", 0]
 
-    print(f"unet={unet_name} size={w}x{h} lora={'on' if a.lora else 'off'}")
+    if use_fast:
+        wf["12"] = {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "model": model_src,
+                "lora_name": LIGHTNING_LORA.name,
+                "strength_model": 1.0,
+            },
+        }
+        model_src = ["12", 0]
+
+    wf["13"] = {
+        "class_type": "ModelSamplingAuraFlow",
+        "inputs": {"model": model_src, "shift": 3.0},
+    }
+    model_src = ["13", 0]
+
+    wf["7"] = {
+        "class_type": "KSampler",
+        "inputs": {
+            "model": model_src,
+            "positive": ["5", 0],
+            "negative": ["11", 0],
+            "latent_image": ["6", 0],
+            "seed": seed,
+            "steps": steps,
+            "cfg": cfg,
+            "sampler_name": "euler",
+            "scheduler": "simple",
+            "denoise": 1.0,
+        },
+    }
+    wf["8"] = {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}}
+    wf["9"] = {
+        "class_type": "SaveImage",
+        "inputs": {"filename_prefix": "Tmp", "images": ["8", 0]},
+    }
+
+    mode_str = "⚡Lightning 4-step" if use_fast else "💎HQ 20-step"
+    print(f"[{mode_str}] unet={unet_name} size={w}x{h} remove_lora={'on' if a.lora else 'off'}")
     out, err = C.run(wf, 900)
     if err:
         print("失敗:", err)
