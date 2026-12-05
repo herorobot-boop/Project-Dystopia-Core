@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 set -uo pipefail
 cd /workspace/Project-Dystopia-Core || exit 1
-PY=/usr/local/bin/python3
-[ -x "$PY" ] || PY=$(command -v python3)
+
+VENV_PY=$(find /workspace/ComfyUI /workspace/runpod-slim -maxdepth 3 -name python3 -path '*/.venv*/bin/python3' 2>/dev/null | head -n1)
+SYS_PY=/usr/local/bin/python3
+[ -x "$SYS_PY" ] || SYS_PY=$(command -v python3)
+PY="${VENV_PY:-$SYS_PY}"
+LLM_PY="$PY"
+
 RAW=out/raw
 mkdir -p data/stories dist/presets out/raw out/ref
-LLM_PY=$(find /workspace -name python3 -path '*/.venv-cu128/*' 2>/dev/null | head -n1)
-[ -n "${LLM_PY:-}" ] || LLM_PY=$PY
 
 PLACES="lingerie_shop:ランジェリーショップ
 open_locker:仕切りなし更衣室
@@ -94,19 +97,19 @@ pick_raw() {
 
 while true; do
   hr
-  echo " Project Dystopia メニュー（全項目・日本語入力対応）"
+  echo " Project Dystopia メニュー（⚡高速化 ＆ 日本語ダメ出し対応）"
   hr
   echo "  1) 短い日本語1行からシチュエーション登録"
   echo " 11) 長文物語ファイル（data/stories/）を選んで4段階成形 ★"
-  echo "  2) 静止画を出す（土台生成）"
-  echo "  3) 画像をダメ出し修正 / 服ズラし・フィニッシュ差分（日本語OK）★"
-  echo "  4) 2〜3人を合成 / 衣装リファレンス合成（日本語OK）"
-  echo "  5) 動画にする（下書き・高速確認 / 日本語OK）"
-  echo "  6) 動画にする（本番・121フレーム / 日本語OK）"
+  echo "  2) 静止画を出す（土台生成：⚡8step高速 / 💎28step標準）"
+  echo "  3) 画像をダメ出し修正 / 服ズラし（⚡4step爆速 / 💎20step高品質）★"
+  echo "  4) 2〜3人を合成 / 衣装リファレンス合成（⚡6step爆速 / 💎24step）"
+  echo "  5) 動画にする（⚡下書き・高速確認 81フレーム）"
+  echo "  6) 動画にする（💎本番・高品質 121フレーム）"
   echo "  7) 一覧を見る"
   echo "  8) 採用 / 不採用"
   echo "  9) 状態（GPU・件数）"
-  echo " 10) スマホで見る（ギャラリー起動）"
+  echo " 10) スマホで見る（Port 8090 ギャラリー起動）"
   echo "  0) 終了"
   read -rp "番号: " c
   case $c in
@@ -129,7 +132,11 @@ while true; do
       [ -n "$b" ] || { echo "ブロックがありません。先に1)または11)を実行してください"; pause; continue; }
       read -rp "枚数 [3]: " n; n=${n:-3}
       read -rp "最初から露出強めにする? [y/N]: " nd
-      args=(--n "$n"); [ "$nd" = "y" ] && args+=(--unlock --nude 0.9)
+      echo "  1) ⚡高速8stepで構図ガチャ（約6秒/枚）  2) 💎標準28stepで高精細（約22秒/枚）"
+      read -rp "速度モード [1]: " sp; sp=${sp:-1}
+      args=(--n "$n")
+      [ "$nd" = "y" ] && args+=(--unlock --nude 0.9)
+      [ "$sp" = "1" ] && args+=(--fast)
       "$PY" scripts/gen_still.py "$b" "${args[@]}"
       pause ;;
     3)
@@ -154,9 +161,13 @@ while true; do
         fi
       fi
       echo "  1) 着衣を維持して指定箇所だけ修正  2) 服を全部脱がせる（remove-clothes LoRA）"
-      read -rp "番号 [1]: " m; m=${m:-1}
-      if [ "$m" = "2" ]; then "$PY" scripts/edit_still.py "$r" "$ins" --lora
-      else "$PY" scripts/edit_still.py "$r" "$ins"; fi
+      read -rp "衣装モード [1]: " m; m=${m:-1}
+      echo "  1) ⚡爆速4stepで確認（約8秒）  2) 💎高品質20stepで仕上げ（約65秒）"
+      read -rp "速度モード [1]: " qm; qm=${qm:-1}
+      eargs=()
+      [ "$m" = "2" ] && eargs+=(--lora)
+      [ "$qm" = "2" ] && eargs+=(--hq)
+      "$PY" scripts/edit_still.py "$r" "$ins" "${eargs[@]}"
       pause ;;
     4)
       echo; echo "土台画像(image1):"; r=$(pick_raw)
@@ -164,7 +175,11 @@ while true; do
       read -rp "参照画像のパス（例: out/ref/dress.png）: " ref
       read -rp "どう合成する?（日本語OK 例: 2枚目の衣装を1枚目の女性に着せて）: " raw_ins
       ins=$("$LLM_PY" scripts/jp_translate.py --mode compose "$raw_ins") || { pause; continue; }
-      "$PY" scripts/compose_still.py "$r" "$ref" "$ins"
+      echo "  1) ⚡爆速6stepで確認（約10秒）  2) 💎高品質24stepで仕上げ（約75秒）"
+      read -rp "速度モード [1]: " qm; qm=${qm:-1}
+      cargs=()
+      [ "$qm" = "2" ] && cargs+=(--hq)
+      "$PY" scripts/compose_still.py "$r" "$ref" "$ins" "${cargs[@]}"
       pause ;;
     5)
       echo; echo "対象画像:"; r=$(pick_raw)
@@ -211,7 +226,7 @@ while true; do
       pause ;;
     10)
       bash scripts/start_smart_gallery.sh
-      echo "スマホで http://<pod-id>-8080.proxy.runpod.net を開く"
+      echo "スマホで RunPod の HTTP Service [Port 8090] を開いてください"
       pause ;;
     0) exit 0 ;;
   esac
