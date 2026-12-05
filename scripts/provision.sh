@@ -1,15 +1,24 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export DEBIAN_FRONTEND=noninteractive
+
+if [ ! -e /workspace/ComfyUI ] && [ -d /workspace/runpod-slim/ComfyUI ]; then
+  ln -s /workspace/runpod-slim/ComfyUI /workspace/ComfyUI
+fi
+
 MAN=/workspace/Project-Dystopia-Core/scripts/manifest.tsv
 COMFY=/workspace/ComfyUI
-PY=/usr/local/bin/python3
-[ -x "$PY" ] || PY=$(command -v python3)
+VENV_PY=$(find /workspace/ComfyUI /workspace/runpod-slim -maxdepth 3 -name python3 -path '*/.venv*/bin/python3' 2>/dev/null | head -n1)
+SYS_PY=/usr/local/bin/python3
+[ -x "$SYS_PY" ] || SYS_PY=$(command -v python3)
+PY="${VENV_PY:-$SYS_PY}"
+
 mkdir -p /workspace/models/llm /workspace/logs /workspace/Project-Dystopia-Core/out/raw
 
 fail() { echo "❌ $1"; exit "${2:-1}"; }
 
 command -v git >/dev/null || fail "git が無い。git入りテンプレートを選ぶこと"
+[ -d "$COMFY" ] || fail "ComfyUI が無い。テンプレートは ComfyUI を選ぶこと"
 
 need=0
 while IFS=$'\t' read -r url dest size sha; do
@@ -31,17 +40,9 @@ if [ "$need" -gt 0 ] && [ "$FREE" -lt "$need_gb" ]; then
 fi
 echo "取得予定 約$(( need / 1073741824 ))GB / 空き ${FREE}GB"
 
-[ -d "$COMFY" ] || fail "ComfyUI が無い。テンプレートは PyTorch ではなく ComfyUI を選ぶこと"
-
 command -v aria2c >/dev/null || { apt-get update -qq && apt-get install -y -qq aria2 >/dev/null; }
 command -v ffmpeg  >/dev/null || apt-get install -y -qq ffmpeg >/dev/null
 command -v aria2c >/dev/null || fail "aria2c 導入失敗"
-
-PIPOPT=""
-"$PY" -m pip install -q pyyaml 2>/dev/null || {
-  PIPOPT="--break-system-packages"
-  "$PY" -m pip install -q $PIPOPT pyyaml || fail "pyyaml 導入失敗"
-}
 
 VHS_DIR="$COMFY/custom_nodes/ComfyUI-VideoHelperSuite"
 if [ ! -d "$VHS_DIR" ]; then
@@ -58,7 +59,8 @@ if [ ! -d "$VHS_DIR" ]; then
   done
 fi
 [ -d "$VHS_DIR" ] || fail "VHS 取得失敗"
-"$PY" -m pip install -q $PIPOPT -r "$VHS_DIR/requirements.txt" 2>/dev/null || true
+"$PY" -m pip install -q -r "$VHS_DIR/requirements.txt" 2>/dev/null \
+  || "$PY" -m pip install -q --break-system-packages -r "$VHS_DIR/requirements.txt" 2>/dev/null || true
 
 bash /workspace/Project-Dystopia-Core/scripts/verify_urls.sh || fail "URL検証で停止" 2
 
