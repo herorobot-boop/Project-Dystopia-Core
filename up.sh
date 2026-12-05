@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 set -uo pipefail
 ROOT=/workspace/Project-Dystopia-Core
-[ -d "$ROOT/.git" ] && git -C "$ROOT" pull --ff-only || git clone [https://github.com/herorobot-boop/Project-Dystopia-Core.git](https://github.com/herorobot-boop/Project-Dystopia-Core.git) "$ROOT"
+if [ -d "$ROOT/.git" ]; then
+  git -C "$ROOT" pull --ff-only || true
+elif [ ! -d "$ROOT" ]; then
+  git clone https://github.com/herorobot-boop/Project-Dystopia-Core.git "$ROOT"
+fi
 cd "$ROOT" 2>/dev/null || { echo "❌ $ROOT が無い"; exit 1; }
 PY=/usr/local/bin/python3
-mkdir -p out/raw out/ref
+mkdir -p out/raw out/ref data/stories dist/presets
 
 echo "=== 1/5 台帳 → YAML ==="
 "$PY" scripts/import_tsv.py || exit 1
