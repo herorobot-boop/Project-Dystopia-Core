@@ -28,7 +28,10 @@ while IFS=$'\t' read -r url dest size sha; do
     need=$((need + size))
   else
     if [ -f "$dest" ] && [ "$(stat -c%s "$dest")" -ge 1048576 ] && [ ! -f "${dest}.aria2" ]; then continue; fi
-    need=$((need + 16106127360))
+    case "$dest" in
+      */loras/*|*/clip_vision/*) need=$((need + 2147483648)) ;;
+      *) need=$((need + 16106127360)) ;;
+    esac
   fi
 done < <(sed -e '$a\' "$MAN")
 
