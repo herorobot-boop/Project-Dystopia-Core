@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""2〜3枚を1枚に合成（衣装参照・部位合成用）。Positive/Negative分離対応。"""
+"""2〜3枚を1枚に合成（衣装参照・部位合成用）。
+既定: Lightning 6-step 高速モード (CFG 1.0 / AuraFlow shift 3.0)
+--hq: 通常 24-step 高品質モード (CFG 2.5)
+"""
 import argparse
 import sys
 import time
@@ -8,6 +11,10 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _common as C
+
+LIGHTNING_LORA = Path(
+    "/workspace/ComfyUI/models/loras/Qwen-Image-Edit-2509-Lightning-4steps-V1.0-bf16.safetensors"
+)
 
 
 def _pick_unet() -> str:
@@ -41,6 +48,7 @@ def main() -> int:
     ap.add_argument("reference")
     ap.add_argument("instruction")
     ap.add_argument("--third")
+    ap.add_argument("--hq", action="store_true", help="24step/CFG2.5の高品質モードで実行")
     ap.add_argument("--seed", type=int, default=-1)
     a = ap.parse_args()
 
@@ -56,6 +64,10 @@ def main() -> int:
 
     w, h = fit(b)
     unet_name = _pick_unet()
+    use_fast = (not a.hq) and ("2509" in unet_name) and LIGHTNING_LORA.exists()
+    steps = 6 if use_fast else 24
+    cfg = 1.0 if use_fast else 2.5
+
     C.purge()
     n1 = C.upload(b)
     n2 = C.upload(r)
@@ -110,26 +122,6 @@ def main() -> int:
             "class_type": "EmptySD3LatentImage",
             "inputs": {"width": w, "height": h, "batch_size": 1},
         },
-        "8": {
-            "class_type": "KSampler",
-            "inputs": {
-                "model": ["1", 0],
-                "positive": ["6", 0],
-                "negative": ["12", 0],
-                "latent_image": ["7", 0],
-                "seed": seed,
-                "steps": 24,
-                "cfg": 2.5,
-                "sampler_name": "euler",
-                "scheduler": "simple",
-                "denoise": 1.0,
-            },
-        },
-        "9": {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}},
-        "10": {
-            "class_type": "SaveImage",
-            "inputs": {"filename_prefix": "Tmp", "images": ["9", 0]},
-        },
     }
 
     if n3:
@@ -137,6 +129,47 @@ def main() -> int:
         wf["6"]["inputs"]["image3"] = ["11", 0]
         wf["12"]["inputs"]["image3"] = ["11", 0]
 
+    model_src = ["1", 0]
+    if use_fast:
+        wf["13"] = {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {
+                "model": model_src,
+                "lora_name": LIGHTNING_LORA.name,
+                "strength_model": 1.0,
+            },
+        }
+        model_src = ["13", 0]
+
+    wf["14"] = {
+        "class_type": "ModelSamplingAuraFlow",
+        "inputs": {"model": model_src, "shift": 3.0},
+    }
+    model_src = ["14", 0]
+
+    wf["8"] = {
+        "class_type": "KSampler",
+        "inputs": {
+            "model": model_src,
+            "positive": ["6", 0],
+            "negative": ["12", 0],
+            "latent_image": ["7", 0],
+            "seed": seed,
+            "steps": steps,
+            "cfg": cfg,
+            "sampler_name": "euler",
+            "scheduler": "simple",
+            "denoise": 1.0,
+        },
+    }
+    wf["9"] = {"class_type": "VAEDecode", "inputs": {"samples": ["8", 0], "vae": ["3", 0]}}
+    wf["10"] = {
+        "class_type": "SaveImage",
+        "inputs": {"filename_prefix": "Tmp", "images": ["9", 0]},
+    }
+
+    mode_str = "⚡Lightning 6-step" if use_fast else "💎HQ 24-step"
+    print(f"[{mode_str}] unet={unet_name} size={w}x{h}")
     out, err = C.run(wf, 900)
     if err:
         print("失敗:", err)
