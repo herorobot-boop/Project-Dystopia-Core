@@ -1,32 +1,37 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export DEBIAN_FRONTEND=noninteractive
-
 MAN=/workspace/Project-Dystopia-Core/scripts/manifest.tsv
 COMFY=/workspace/ComfyUI
 PY=/usr/local/bin/python3
+[ -x "$PY" ] || PY=$(command -v python3)
 mkdir -p /workspace/models/llm /workspace/logs /workspace/Project-Dystopia-Core/out/raw
 
-fail() { echo "❌ ${1}"; exit "${2:-1}"; }
+fail() { echo "❌ $1"; exit "${2:-1}"; }
+
 command -v git >/dev/null || fail "git が無い。git入りテンプレートを選ぶこと"
 
 need=0
 while IFS=$'\t' read -r url dest size sha; do
   [ -z "${url:-}" ] && continue
-  [ "$size" = "*" ] && continue
-  if [ -f "$dest" ] && [ "$(stat -c%s "$dest")" = "$size" ]; then continue; fi
-  need=$((need + size))
+  if [ "$size" != "*" ]; then
+    if [ -f "$dest" ] && [ "$(stat -c%s "$dest")" = "$size" ]; then continue; fi
+    need=$((need + size))
+  else
+    if [ -f "$dest" ] && [ "$(stat -c%s "$dest")" -ge 1048576 ] && [ ! -f "${dest}.aria2" ]; then continue; fi
+    need=$((need + 16106127360))
+  fi
 done < <(sed -e '$a\' "$MAN")
-need_gb=$(( need / 1073741824 + 15 ))
 
+need_gb=$(( need / 1073741824 + 10 ))
 FREE=$(df -BG --output=avail /workspace | tail -1 | tr -dc '0-9')
 [ -n "$FREE" ] || fail "空き容量を判定できない"
 if [ "$need" -gt 0 ] && [ "$FREE" -lt "$need_gb" ]; then
-  fail "不足分 ${need_gb}GB に対し空き ${FREE}GB。200GBにすること"
+  fail "不足分 約${need_gb}GB に対し空き ${FREE}GB。ディスク容量を増やすこと"
 fi
-echo "不足分 $(( need / 1073741824 ))GB / 空き ${FREE}GB"
+echo "取得予定 約$(( need / 1073741824 ))GB / 空き ${FREE}GB"
 
-[ -d "$COMFY" ] || fail "ComfyUI が無い。テンプレートは PyTorch ではなく ComfyUI"
+[ -d "$COMFY" ] || fail "ComfyUI が無い。テンプレートは PyTorch ではなく ComfyUI を選ぶこと"
 
 command -v aria2c >/dev/null || { apt-get update -qq && apt-get install -y -qq aria2 >/dev/null; }
 command -v ffmpeg  >/dev/null || apt-get install -y -qq ffmpeg >/dev/null
@@ -43,7 +48,7 @@ if [ ! -d "$VHS_DIR" ]; then
   for i in 1 2 3; do
     rm -rf "$VHS_DIR" /tmp/vhs.tar.gz
     mkdir -p "$VHS_DIR"
-    if curl -fL "https://codeload.github.com/Kosinkadink/ComfyUI-VideoHelperSuite/tar.gz/refs/heads/main" -o /tmp/vhs.tar.gz \
+    if curl -fsSL "https://codeload.github.com/Kosinkadink/ComfyUI-VideoHelperSuite/tar.gz/refs/heads/main" -o /tmp/vhs.tar.gz \
        && tar -xzf /tmp/vhs.tar.gz -C "$VHS_DIR" --strip-components=1; then
       rm -f /tmp/vhs.tar.gz
       break
@@ -53,8 +58,7 @@ if [ ! -d "$VHS_DIR" ]; then
   done
 fi
 [ -d "$VHS_DIR" ] || fail "VHS 取得失敗"
-"$PY" -m pip install -q $PIPOPT -r \
-  "$VHS_DIR/requirements.txt" 2>/dev/null
+"$PY" -m pip install -q $PIPOPT -r "$VHS_DIR/requirements.txt" 2>/dev/null || true
 
 bash /workspace/Project-Dystopia-Core/scripts/verify_urls.sh || fail "URL検証で停止" 2
 
@@ -68,6 +72,9 @@ while IFS=$'\t' read -r url dest size sha; do
   [ -z "${url:-}" ] && continue
   mkdir -p "$(dirname "$dest")"
   if [ "$size" != "*" ] && [ -f "$dest" ] && [ "$(stat -c%s "$dest")" = "$size" ]; then
+    echo "  skip $(basename "$dest")"; continue
+  fi
+  if [ "$size" = "*" ] && [ -f "$dest" ] && [ "$(stat -c%s "$dest")" -ge 1048576 ] && [ ! -f "${dest}.aria2" ]; then
     echo "  skip $(basename "$dest")"; continue
   fi
   aria2c -c -x4 -s4 -k1M --file-allocation=none --max-tries=8 --retry-wait=10 \
@@ -84,6 +91,8 @@ while IFS=$'\t' read -r url dest size sha; do
   head -c1 "$dest" | grep -qE '^[<{]' && fail "HTML混入 $(basename "$dest")"
   if [ "$size" != "*" ]; then
     [ "$s" = "$size" ] || fail "サイズ不一致 $(basename "$dest")"
+  fi
+  if [ "$sha" != "*" ]; then
     [ "$(sha256sum "$dest" | cut -d' ' -f1)" = "$sha" ] || fail "SHA不一致 $(basename "$dest")"
   fi
   echo "  OK $(basename "$dest")"
