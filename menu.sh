@@ -2,8 +2,9 @@
 set -uo pipefail
 cd /workspace/Project-Dystopia-Core || exit 1
 PY=/usr/local/bin/python3
+[ -x "$PY" ] || PY=$(command -v python3)
 RAW=out/raw
-mkdir -p data/stories dist/presets
+mkdir -p data/stories dist/presets out/raw out/ref
 LLM_PY=$(find /workspace -name python3 -path '*/.venv-cu128/*' 2>/dev/null | head -n1)
 [ -n "${LLM_PY:-}" ] || LLM_PY=$PY
 
@@ -27,13 +28,13 @@ hr() { printf '─%.0s' {1..60}; echo; }
 pause() { read -rp "Enterで戻る " _; }
 
 pick_place() {
-  echo "場所を選んでください"
+  echo "場所を選んでください" >&2
   local i=1
   while IFS=: read -r id name; do
-    printf '  %2d) %s\n' "$i" "$name"
+    printf '  %2d) %s\n' "$i" "$name" >&2
     eval "P_$i=$id"; i=$((i+1))
   done <<< "$PLACES"
-  echo "  m) 自分で英単語を入力"
+  echo "  m) 自分で英単語を入力" >&2
   read -rp "番号: " n
   if [ "$n" = "m" ]; then read -rp "英小文字で入力: " id; echo "$id"; return; fi
   eval "echo \$P_$n"
@@ -69,10 +70,10 @@ pick_preset() {
   local list=() f
   while read -r f; do list+=("$f"); done < <(find dist/presets -name '*.tsv' 2>/dev/null | sort)
   [ ${#list[@]} -gt 0 ] || { echo ""; return; }
-  echo "  0) 自分で英語を入力する" >&2
+  echo "  0) 日本語（または英語）で自由にダメ出し・変更指示を書く ★おすすめ" >&2
   local i=1
   for f in "${list[@]}"; do
-    printf '  %2d) %s の自動成形プリセットを使う\n' "$i" "$(basename "$f" .tsv)" >&2
+    printf '  %2d) %s の物語プリセットを使う\n' "$i" "$(basename "$f" .tsv)" >&2
     eval "PR_$i=$f"; i=$((i+1))
   done
   read -rp "番号 [0]: " n
@@ -93,15 +94,15 @@ pick_raw() {
 
 while true; do
   hr
-  echo " Project Dystopia メニュー"
+  echo " Project Dystopia メニュー（全項目・日本語入力対応）"
   hr
   echo "  1) 短い日本語1行からシチュエーション登録"
-  echo " 11) 長文物語ファイル（data/stories/）を1つ選んで成形 ★おすすめ"
+  echo " 11) 長文物語ファイル（data/stories/）を選んで4段階成形 ★"
   echo "  2) 静止画を出す（土台生成）"
-  echo "  3) 一部だけ変える（服ズラし・フィニッシュ差分）"
-  echo "  4) 2〜3人を合成する / 衣装リファレンス合成"
-  echo "  5) 動画にする（下書き・高速確認）"
-  echo "  6) 動画にする（本番・121フレーム）"
+  echo "  3) 画像をダメ出し修正 / 服ズラし・フィニッシュ差分（日本語OK）★"
+  echo "  4) 2〜3人を合成 / 衣装リファレンス合成（日本語OK）"
+  echo "  5) 動画にする（下書き・高速確認 / 日本語OK）"
+  echo "  6) 動画にする（本番・121フレーム / 日本語OK）"
   echo "  7) 一覧を見る"
   echo "  8) 採用 / 不採用"
   echo "  9) 状態（GPU・件数）"
@@ -127,12 +128,12 @@ while true; do
       echo; echo "ブロック:"; b=$(pick_block)
       [ -n "$b" ] || { echo "ブロックがありません。先に1)または11)を実行してください"; pause; continue; }
       read -rp "枚数 [3]: " n; n=${n:-3}
-      read -rp "最初から脱がせ気味にする? [y/N]: " nd
+      read -rp "最初から露出強めにする? [y/N]: " nd
       args=(--n "$n"); [ "$nd" = "y" ] && args+=(--unlock --nude 0.9)
       "$PY" scripts/gen_still.py "$b" "${args[@]}"
       pause ;;
     3)
-      echo; echo "対象画像:"; r=$(pick_raw)
+      echo; echo "修正・差分編集する元画像:"; r=$(pick_raw)
       [ -n "$r" ] || { echo "画像がありません"; pause; continue; }
       pr=$(pick_preset)
       if [ -n "$pr" ]; then
@@ -143,34 +144,50 @@ while true; do
         read -rp "どちらを使う? [1/2]: " stg
         [ "$stg" = "2" ] && ins="$e2" || ins="$e1"
       else
-        read -rp "何をする?（例: Only pull the bra cup down）: " ins
+        echo "どこをどう直したいですか？（日本語でそのまま入力OK・全脱衣のみなら空Enter）"
+        echo "例: 背景と服はそのままで、表情を無表情に変えて片方のブラだけ下にずらして"
+        read -rp "指示: " raw_ins
+        if [ -n "$raw_ins" ]; then
+          ins=$("$LLM_PY" scripts/jp_translate.py --mode edit "$raw_ins") || { pause; continue; }
+        else
+          ins=""
+        fi
       fi
-      echo "  1) 部分だけ変更（着衣維持）  2) 全部脱がせる（remove-clothes LoRA）"
+      echo "  1) 着衣を維持して指定箇所だけ修正  2) 服を全部脱がせる（remove-clothes LoRA）"
       read -rp "番号 [1]: " m; m=${m:-1}
       if [ "$m" = "2" ]; then "$PY" scripts/edit_still.py "$r" "$ins" --lora
       else "$PY" scripts/edit_still.py "$r" "$ins"; fi
       pause ;;
     4)
-      echo; echo "土台画像:"; r=$(pick_raw)
+      echo; echo "土台画像(image1):"; r=$(pick_raw)
       [ -n "$r" ] || { echo "画像がありません"; pause; continue; }
-      read -rp "参照画像のパス（out/ref/...）: " ref
-      read -rp "どう合成する?（例: his hand cups her breast）: " ins
+      read -rp "参照画像のパス（例: out/ref/dress.png）: " ref
+      read -rp "どう合成する?（日本語OK 例: 2枚目の衣装を1枚目の女性に着せて）: " raw_ins
+      ins=$("$LLM_PY" scripts/jp_translate.py --mode compose "$raw_ins") || { pause; continue; }
       "$PY" scripts/compose_still.py "$r" "$ref" "$ins"
       pause ;;
     5)
       echo; echo "対象画像:"; r=$(pick_raw)
       [ -n "$r" ] || { echo "画像がありません"; pause; continue; }
       pr=$(pick_preset)
-      if [ -n "$pr" ]; then mo=$(sed -n '3p' "$pr"); echo "使用モーション: $mo"
-      else read -rp "動き（例: she slowly exhales）: " mo; fi
+      if [ -n "$pr" ]; then
+        mo=$(sed -n '3p' "$pr"); echo "使用モーション: $mo"
+      else
+        read -rp "動き（日本語OK 例: ゆっくり呼吸しながら胸が弾んで腰が揺れる）: " raw_mo
+        mo=$("$LLM_PY" scripts/jp_translate.py --mode motion "$raw_mo") || { pause; continue; }
+      fi
       "$PY" scripts/wan5b_i2v.py "$r" "$mo" --fast --frames 81
       pause ;;
     6)
       echo; echo "対象画像:"; r=$(pick_raw)
       [ -n "$r" ] || { echo "画像がありません"; pause; continue; }
       pr=$(pick_preset)
-      if [ -n "$pr" ]; then mo=$(sed -n '3p' "$pr"); echo "使用モーション: $mo"
-      else read -rp "動き（例: slow pelvic rocking）: " mo; fi
+      if [ -n "$pr" ]; then
+        mo=$(sed -n '3p' "$pr"); echo "使用モーション: $mo"
+      else
+        read -rp "動き（日本語OK 例: ゆっくり呼吸しながら胸が弾んで腰が揺れる）: " raw_mo
+        mo=$("$LLM_PY" scripts/jp_translate.py --mode motion "$raw_mo") || { pause; continue; }
+      fi
       "$PY" scripts/wan5b_i2v.py "$r" "$mo" --frames 121
       pause ;;
     7)
