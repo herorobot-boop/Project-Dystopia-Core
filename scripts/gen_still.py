@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""dist/blocks の .md から POSITIVE を読んで土台静止画を生成する。"""
+"""dist/blocks の .md から POSITIVE を読んで土台静止画を生成する。
+--fast 指定時は Hyper-FLUX 8-step LoRA (strength 0.125) で約3.5倍高速化する。
+"""
 import argparse
 import re
 import sys
@@ -11,6 +13,7 @@ import _common as C
 
 UNLOCK = "aidmaNSFWunlock, "
 STYLE = Path("/workspace/ComfyUI/models/loras/MS_Nude_Style_Flux_V2.safetensors")
+HYPER_LORA = Path("/workspace/ComfyUI/models/loras/Hyper-FLUX.1-dev-8steps-lora.safetensors")
 CKPT_DIR = Path("/workspace/ComfyUI/models/checkpoints")
 CKPTS = (
     "fluxed_up_13.1_fp8.safetensors",
@@ -39,6 +42,7 @@ def main() -> int:
     ap.add_argument("--height", type=int, default=1216)
     ap.add_argument("--unlock", action="store_true")
     ap.add_argument("--nude", type=float, default=0.35)
+    ap.add_argument("--fast", action="store_true", help="Hyper-FLUX 8-step高速生成")
     ap.add_argument("--seed", type=int, default=-1)
     a = ap.parse_args()
 
@@ -51,8 +55,12 @@ def main() -> int:
         pos = UNLOCK + pos
 
     ckpt = _pick_ckpt()
+    use_fast = a.fast and HYPER_LORA.exists()
+    steps = 8 if use_fast else 28
+
     C.purge()
-    print(f"土台モデル: {ckpt} / LoRA強度: {a.nude}")
+    mode_str = "⚡Hyper 8-step" if use_fast else "💎標準 28-step"
+    print(f"[{mode_str}] 土台モデル: {ckpt} / LoRA強度: {a.nude}")
 
     for i in range(a.n):
         seed = a.seed if a.seed >= 0 else int(time.time() * 1000) % 10**9 + i
@@ -91,6 +99,17 @@ def main() -> int:
             }
             model_src, clip_src = ["3", 0], ["3", 1]
 
+        if use_fast:
+            wf["10"] = {
+                "class_type": "LoraLoaderModelOnly",
+                "inputs": {
+                    "model": model_src,
+                    "lora_name": HYPER_LORA.name,
+                    "strength_model": 0.125,
+                },
+            }
+            model_src = ["10", 0]
+
         wf["4"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": clip_src, "text": pos}}
         wf["5"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": clip_src, "text": neg}}
         wf["7"] = {
@@ -101,7 +120,7 @@ def main() -> int:
                 "negative": ["5", 0],
                 "latent_image": ["6", 0],
                 "seed": seed,
-                "steps": 28,
+                "steps": steps,
                 "cfg": 1.0,
                 "sampler_name": "euler",
                 "scheduler": "simple",
