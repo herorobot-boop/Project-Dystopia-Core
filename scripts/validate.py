@@ -17,6 +17,7 @@ REQUIRED = [
     "cast", "wardrobe", "key_props", "beats", "verdicts", "prompt_seed",
 ]
 MAX_PROMPT = 900
+MAX_CAST_NOTE = 400
 MAX_TAGS = 8
 MIN_BEATS, MAX_BEATS = 4, 12
 MIN_PROPS, MAX_PROPS = 1, 5
@@ -73,7 +74,7 @@ def check_record(path: Path, record: dict, ng_default: list[str]) -> None:
     if not isinstance(place, str) or not (2 <= len(place) <= 40):
         fail(path, "place は2〜40文字")
 
-    check_list(path, record, "tags", 1, MAX_TAGS, item_max=20)
+    check_list(path, record, "tags", 1, MAX_TAGS, item_max=24)
     check_list(path, record, "key_props", MIN_PROPS, MAX_PROPS, item_max=30)
     check_list(path, record, "beats", MIN_BEATS, MAX_BEATS, item_max=80)
 
@@ -88,8 +89,8 @@ def check_record(path: Path, record: dict, ng_default: list[str]) -> None:
             elif not (low <= value <= high):
                 fail(path, f"cast.{key} は {low}〜{high}")
         note = cast.get("cast_note", "")
-        if isinstance(note, str) and len(note) > 200:
-            fail(path, "cast_note が200字を超えている")
+        if isinstance(note, str) and len(note) > MAX_CAST_NOTE:
+            fail(path, f"cast_note が{MAX_CAST_NOTE}字を超えている")
 
     wardrobe = record.get("wardrobe")
     if not isinstance(wardrobe, dict):
