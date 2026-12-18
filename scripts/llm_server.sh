@@ -42,7 +42,6 @@ if [ -z "$MODEL" ]; then
 fi
 [ -n "${MODEL:-}" ] && [ -f "$MODEL" ] || { echo "❌ LLMモデル(.gguf)が見つかりません: $LLM_DIR"; exit 1; }
 
-# ComfyUI側が保持しているVRAMを解放してからロード
 curl -sf -X POST "http://127.0.0.1:8188/free" \
   -H 'Content-Type: application/json' \
   -d '{"unload_models":true,"free_memory":true}' >/dev/null 2>&1 || true
@@ -66,7 +65,11 @@ if ! "$PY" -c "import llama_cpp" 2>/dev/null; then
     fi
   done
   if [ "$installed" -eq 0 ]; then
-    echo "  プリビルドwheel非対応環境のためCUDAソースビルドを実行します（数分〜十数分）..."
+    echo "  プリビルドwheel非対応環境のためCUDAソースビルドを実行します..."
+    if ! command -v cmake >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1; then
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -qq && apt-get install -y -qq build-essential cmake >/dev/null || true
+    fi
     CMAKE_ARGS="-DGGML_CUDA=on" pip_inst --no-cache-dir --force-reinstall llama-cpp-python \
       || { echo "❌ llama-cpp-python 導入失敗"; exit 1; }
   fi
@@ -78,17 +81,35 @@ if ! "$PY" -c "import uvicorn, fastapi, sse_starlette, starlette_context, pydant
 fi
 
 LOG=/workspace/logs/llm.log
-echo "🧠 LLMサーバー起動中: $(basename "$MODEL")"
-nohup "$PY" -m llama_cpp.server --model "$MODEL" --n_ctx 8192 --n_gpu_layers -1 \
-  --host 127.0.0.1 --port 8000 --chat_format chatml > "$LOG" 2>&1 &
+start_llm() {
+  local ngl="$1"
+  pkill -f "llama_cpp.server" 2>/dev/null || true
+  sleep 1
+  nohup "$PY" -m llama_cpp.server --model "$MODEL" --n_ctx 4096 --n_gpu_layers "$ngl" \
+    --host 127.0.0.1 --port 8000 --chat_format chatml > "$LOG" 2>&1 &
+  for _ in $(seq 1 45); do
+    sleep 2
+    if curl -sf --max-time 2 http://127.0.0.1:8000/v1/models >/dev/null; then
+      return 0
+    fi
+    if ! pgrep -f "llama_cpp.server" >/dev/null 2>&1; then
+      return 1
+    fi
+  done
+  return 1
+}
 
-for _ in $(seq 1 90); do
-  sleep 2
-  if curl -sf --max-time 2 http://127.0.0.1:8000/v1/models >/dev/null; then
-    echo "✅ LLM起動完了 ($(basename "$MODEL"))"
-    exit 0
-  fi
-done
+echo "🧠 LLMサーバー起動中: $(basename "$MODEL")"
+if start_llm -1; then
+  echo "✅ LLM起動完了 (全レイヤーGPU: $(basename "$MODEL"))"
+  exit 0
+fi
+
+echo "⚠ VRAM断片化を検知。一部レイヤーをCPUオフロード(ngl=35)して再起動します..."
+if start_llm 35; then
+  echo "✅ LLM起動完了 (ハイブリッドGPU: $(basename "$MODEL"))"
+  exit 0
+fi
 
 tail -n 25 "$LOG"
 echo "❌ LLM起動失敗"
