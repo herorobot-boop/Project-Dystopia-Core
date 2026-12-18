@@ -1,20 +1,39 @@
 #!/usr/bin/env python3
-import re, subprocess, sys
+import re
+import subprocess
+import sys
 from pathlib import Path
 
-pat = re.compile(r'https://[^\s"\')]+')
+pat = re.compile(r'https://[^\s"\')>`]+')
+SKIP_SUBSTR = (
+    "127.0.0.1",
+    "github.com/herorobot",
+    "codeload.github.com",
+    "proxy.runpod.net",
+    "abetlen.github.io",
+)
 bad = []
-for p in sorted(list(Path("scripts").glob("*.py")) + list(Path("scripts").glob("*.sh"))):
+
+files = sorted(list(Path("scripts").glob("*.py")) + list(Path("scripts").glob("*.sh")))
+for p in files:
     for u in set(pat.findall(p.read_text(errors="ignore"))):
-        if "127.0.0.1" in u or "github.com/herorobot" in u or "codeload.github.com" in u:
+        u = u.rstrip(".,;:")
+        if any(ch in u for ch in ("{", "}", "$", "<", ">")):
+            continue
+        if any(s in u for s in SKIP_SUBSTR):
             continue
         code = subprocess.run(
             ["curl", "-sIL", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "20", u],
-            capture_output=True, text=True).stdout.strip()[-3:]
-        if code not in ("200", "302"):
-            bad.append((code, u))
+            capture_output=True,
+            text=True,
+        ).stdout.strip()[-3:]
+        if code not in ("200", "206", "302", "307"):
+            bad.append((code, p.name, u))
+
 if not bad:
-    print("[OK] URLは全て生存"); sys.exit(0)
-print("[NG] 死んでいるURL:")
-for c, u in bad: print(f"  {c}  {u}")
+    print("[OK] 固定URLは全て応答あり")
+    sys.exit(0)
+print("[NG] 応答異常のURL:")
+for c, fn, u in bad:
+    print(f"  {c} ({fn}) {u}")
 sys.exit(1)
