@@ -19,7 +19,8 @@ PY=$(resolve_py)
 LLM_PY="$PY"
 
 RAW=out/raw
-mkdir -p data/stories dist/presets out/raw out/ref
+SEL=out/selected
+mkdir -p data/stories dist/presets "$RAW" "$SEL" out/rejected out/ref
 
 PLACES="lingerie_shop:ランジェリーショップ
 open_locker:仕切りなし更衣室
@@ -96,11 +97,25 @@ pick_preset() {
 }
 
 pick_raw() {
-  local list=() f
-  while read -r f; do list+=("$f"); done < <(ls -1 $RAW 2>/dev/null | grep -E '^[0-9]{4}\.' | sort)
-  [ ${#list[@]} -gt 0 ] || { echo ""; return; }
-  local i=1
-  for f in "${list[@]}"; do printf '  %2d) %s\n' "$i" "$f" >&2; eval "R_$i=$f"; i=$((i+1)); done
+  local paths=() labels=() f
+  while read -r f; do
+    [ -n "$f" ] || continue
+    paths+=("$SEL/$f")
+    labels+=("⭐採用済 $f")
+  done < <(ls -1 "$SEL" 2>/dev/null | grep -E '^[0-9]{4}\.(png|jpg|jpeg|webp)$' | sort)
+  while read -r f; do
+    [ -n "$f" ] || continue
+    paths+=("$RAW/$f")
+    labels+=("未選別   $f")
+  done < <(ls -1 "$RAW" 2>/dev/null | grep -E '^[0-9]{4}\.(png|jpg|jpeg|webp)$' | sort)
+
+  [ ${#paths[@]} -gt 0 ] || { echo ""; return; }
+  local i=1 idx=0
+  for idx in "${!paths[@]}"; do
+    printf '  %2d) %s\n' "$i" "${labels[$idx]}" >&2
+    eval "R_$i=\"${paths[$idx]}\""
+    i=$((i+1))
+  done
   read -rp "番号: " n
   eval "echo \$R_$n"
 }
@@ -114,8 +129,8 @@ while true; do
   echo "  2) 静止画を出す（土台生成：⚡8step高速 / 💎28step標準）"
   echo "  3) 画像をダメ出し修正 / 差分編集（⚡4step爆速 / 💎20step高品質）★"
   echo "  4) 2〜3人を合成 / 衣装リファレンス合成（⚡6step爆速 / 💎24step）"
-  echo "  5) 動画にする（⚡下書き・高速確認 81f）[初回のみ動画モデル取得]"
-  echo "  6) 動画にする（💎本番・高品質 121f）[初回のみ動画モデル取得]"
+  echo "  5) 動画にする（⚡下書き・高速確認 480p/81f）[初回のみ動画モデル取得]"
+  echo "  6) 動画にする（💎本番・121f）[初回のみ動画モデル取得]"
   echo "  7) 一覧を見る"
   echo "  8) 採用 / 不採用"
   echo "  9) 状態（GPU・件数）"
@@ -142,7 +157,7 @@ while true; do
       [ -n "$b" ] || { echo "ブロックがありません。先に1)または11)を実行してください"; pause; continue; }
       read -rp "枚数 [3]: " n; n=${n:-3}
       read -rp "最初から露出強めにする? [y/N]: " nd
-      echo "  1) ⚡高速8stepで構図ガチャ（目安6秒/枚）  2) 💎標準28stepで高精細（目安22秒/枚）"
+      echo "  1) ⚡高速8stepで構図ガチャ  2) 💎標準28stepで高精細"
       read -rp "速度モード [1]: " sp; sp=${sp:-1}
       args=(--n "$n")
       [ "$nd" = "y" ] && args+=(--unlock --nude 0.9)
@@ -161,7 +176,7 @@ while true; do
         read -rp "どちらを使う? [1/2]: " stg
         [ "$stg" = "2" ] && ins="$e2" || ins="$e1"
       else
-        echo "どこをどう直したいですか？（日本語でそのまま入力OK・英語入力ならLLM不要で即時実行）"
+        echo "どこをどう直したいですか？（日本語OK・英語入力ならLLM不要で即時実行）"
         echo "例: 背景と服はそのままで、表情を無表情に変えて片側だけずらして"
         read -rp "指示: " raw_ins
         if [ -n "$raw_ins" ]; then
@@ -172,7 +187,7 @@ while true; do
       fi
       echo "  1) 着衣を維持して指定箇所だけ修正  2) 服を全部外す（remove-clothes LoRA）"
       read -rp "衣装モード [1]: " m; m=${m:-1}
-      echo "  1) ⚡爆速4stepで確認（目安8秒）  2) 💎高品質20stepで仕上げ（目安65秒）"
+      echo "  1) ⚡爆速4stepで確認  2) 💎高品質20stepで仕上げ"
       read -rp "速度モード [1]: " qm; qm=${qm:-1}
       eargs=()
       [ "$m" = "2" ] && eargs+=(--lora)
@@ -185,7 +200,7 @@ while true; do
       read -rp "参照画像のパス（例: out/ref/dress.png）: " ref
       read -rp "どう合成する?（日本語OK 例: 2枚目の衣装を1枚目の女性に着せて）: " raw_ins
       ins=$("$LLM_PY" scripts/jp_translate.py --mode compose "$raw_ins") || { pause; continue; }
-      echo "  1) ⚡爆速6stepで確認（目安10秒）  2) 💎高品質24stepで仕上げ（目安75秒）"
+      echo "  1) ⚡爆速6stepで確認  2) 💎高品質24stepで仕上げ"
       read -rp "速度モード [1]: " qm; qm=${qm:-1}
       cargs=()
       [ "$qm" = "2" ] && cargs+=(--hq)
@@ -202,7 +217,7 @@ while true; do
         mo=$("$LLM_PY" scripts/jp_translate.py --mode motion "$raw_mo") || { pause; continue; }
       fi
       bash scripts/provision.sh video || { pause; continue; }
-      "$PY" scripts/wan5b_i2v.py "$r" "$mo" --fast --frames 81
+      "$PY" scripts/wan5b_i2v.py "$r" "$mo" --fast --frames 81 --size 480
       pause ;;
     6)
       echo; echo "対象画像:"; r=$(pick_raw)
@@ -214,18 +229,22 @@ while true; do
         read -rp "動き（日本語OK 例: ゆっくり呼吸しながら胸が弾んで揺れる）: " raw_mo
         mo=$("$LLM_PY" scripts/jp_translate.py --mode motion "$raw_mo") || { pause; continue; }
       fi
+      echo "  1) 標準 576p（24GB VRAM安定・推奨）  2) 高精細 720p"
+      read -rp "解像度 [1]: " sz; sz=${sz:-1}
+      vsize=576; [ "$sz" = "2" ] && vsize=720
       bash scripts/provision.sh video || { pause; continue; }
-      "$PY" scripts/wan5b_i2v.py "$r" "$mo" --frames 121
+      "$PY" scripts/wan5b_i2v.py "$r" "$mo" --frames 121 --size "$vsize"
       pause ;;
     7)
       echo; echo "--- ブロック ---"
       for f in $(find dist/blocks -name '*.md' 2>/dev/null | sort); do
         printf '%-34s %s\n' "$(basename "$f" .md)" "$(head -1 "$f" | sed 's/^# //')"
       done
-      echo "--- 生成物 ---"; ls -1 $RAW 2>/dev/null | grep -E '^[0-9]{4}\.' || echo "(なし)"
+      echo "--- ⭐採用済 (out/selected) ---"; ls -1 "$SEL" 2>/dev/null | grep -E '^[0-9]{4}\.' || echo "(なし)"
+      echo "--- 未選別 (out/raw) ---"; ls -1 "$RAW" 2>/dev/null | grep -E '^[0-9]{4}\.' || echo "(なし)"
       pause ;;
     8)
-      echo; ls -1 $RAW 2>/dev/null | grep -E '^[0-9]{4}\.'
+      echo; ls -1 "$RAW" 2>/dev/null | grep -E '^[0-9]{4}\.' || echo "(未選別なし)"
       read -rp "採用する番号（空白区切り）: " a
       [ -n "$a" ] && "$PY" scripts/promote.py $a
       read -rp "不採用にする番号（空白区切り・空でも可）: " rj
@@ -238,7 +257,11 @@ while true; do
       pause ;;
     10)
       bash scripts/start_smart_gallery.sh
-      echo "スマホで RunPod の HTTP Service [Port 8090] を開いてください"
+      if [ -n "${RUNPOD_POD_ID:-}" ]; then
+        echo "📱 スマホで開くURL: https://${RUNPOD_POD_ID}-8090.proxy.runpod.net"
+      else
+        echo "📱 RunPod の Connect 画面から HTTP Service [Port 8090] を開いてください"
+      fi
       pause ;;
     0) exit 0 ;;
   esac
