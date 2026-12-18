@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Wan2.2 TI2V-5B 微動動画。既定は素の5B 25step。--fast でTurbo下書き。"""
 import argparse
-import sys
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -10,6 +10,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _common as C
 
 SIZES = {480: (480, 832), 576: (576, 1024), 720: (704, 1280)}
+SEL = C.ROOT / "out" / "selected"
+
+
+def resolve_img(arg: str) -> Path | None:
+    for p in (Path(arg), C.RAW / arg, SEL / arg, C.COMFY_OUT / arg):
+        if p.is_file():
+            return p
+    return None
 
 
 def main() -> int:
@@ -20,21 +28,16 @@ def main() -> int:
     ap.add_argument("--more-motion", action="store_true")
     ap.add_argument("--shift", type=float, default=-1.0)
     ap.add_argument("--frames", type=int, default=121)
-    ap.add_argument("--size", type=int, default=720, choices=[480, 576, 720])
+    ap.add_argument("--size", type=int, default=576, choices=[480, 576, 720])
     ap.add_argument("--seed", type=int, default=-1)
     a = ap.parse_args()
 
-    src = Path(a.image)
-    if not src.exists() and (C.RAW / a.image).exists():
-        src = C.RAW / a.image
-    if not src.exists() and (C.COMFY_OUT / a.image).exists():
-        src = C.COMFY_OUT / a.image
-    if not src.exists():
+    src = resolve_img(a.image)
+    if not src:
         print("画像が無い:", a.image)
         return 1
 
     W, H = SIZES[a.size]
-
     if a.fast:
         turbo = Path("/workspace/ComfyUI/models/diffusion_models/Wan2_2-TI2V-5B-Turbo_fp16.safetensors")
         if turbo.exists():
@@ -43,6 +46,7 @@ def main() -> int:
             unet, steps, cfg, shift = "wan2.2_ti2v_5B_fp16.safetensors", 8, 1.0, 8.0
     else:
         unet, steps, cfg, shift = "wan2.2_ti2v_5B_fp16.safetensors", 25, 5.0, 8.0
+
     if a.more_motion:
         if a.fast:
             steps, cfg, shift = 6, 1.5, 6.0
@@ -57,41 +61,78 @@ def main() -> int:
 
     wf = {
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet, "weight_dtype": "default"}},
-        "2": {"class_type": "CLIPLoader",
-              "inputs": {"clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors", "type": "wan"}},
+        "2": {
+            "class_type": "CLIPLoader",
+            "inputs": {"clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors", "type": "wan"},
+        },
         "3": {"class_type": "VAELoader", "inputs": {"vae_name": "wan2.2_vae.safetensors"}},
         "4": {"class_type": "LoadImage", "inputs": {"image": name}},
         "5": {"class_type": "ModelSamplingSD3", "inputs": {"model": ["1", 0], "shift": shift}},
         "6": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": a.motion}},
         "7": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": ""}},
-        "8": {"class_type": "Wan22ImageToVideoLatent",
-              "inputs": {"vae": ["3", 0], "width": W, "height": H,
-                         "length": a.frames, "batch_size": 1, "start_image": ["4", 0]}},
-        "9": {"class_type": "KSampler",
-              "inputs": {"model": ["5", 0], "positive": ["6", 0], "negative": ["7", 0],
-                         "latent_image": ["8", 0], "seed": seed, "steps": steps, "cfg": cfg,
-                         "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0}},
-        "10": {"class_type": "VAEDecodeTiled",
-               "inputs": {"samples": ["9", 0], "vae": ["3", 0],
-                          "tile_size": 256, "overlap": 64,
-                          "temporal_size": 32, "temporal_overlap": 8}},
-        "11": {"class_type": "VHS_VideoCombine",
-               "inputs": {"images": ["10", 0], "frame_rate": 24, "loop_count": 0,
-                          "filename_prefix": "TmpVid", "format": "video/h264-mp4",
-                          "pingpong": False, "save_output": True}},
+        "8": {
+            "class_type": "Wan22ImageToVideoLatent",
+            "inputs": {
+                "vae": ["3", 0],
+                "width": W,
+                "height": H,
+                "length": a.frames,
+                "batch_size": 1,
+                "start_image": ["4", 0],
+            },
+        },
+        "9": {
+            "class_type": "KSampler",
+            "inputs": {
+                "model": ["5", 0],
+                "positive": ["6", 0],
+                "negative": ["7", 0],
+                "latent_image": ["8", 0],
+                "seed": seed,
+                "steps": steps,
+                "cfg": cfg,
+                "sampler_name": "euler",
+                "scheduler": "simple",
+                "denoise": 1.0,
+            },
+        },
+        "10": {
+            "class_type": "VAEDecodeTiled",
+            "inputs": {
+                "samples": ["9", 0],
+                "vae": ["3", 0],
+                "tile_size": 512,
+                "overlap": 64,
+                "temporal_size": 64,
+                "temporal_overlap": 8,
+            },
+        },
+        "11": {
+            "class_type": "VHS_VideoCombine",
+            "inputs": {
+                "images": ["10", 0],
+                "frame_rate": 24,
+                "loop_count": 0,
+                "filename_prefix": "TmpVid",
+                "format": "video/h264-mp4",
+                "pingpong": False,
+                "save_output": True,
+            },
+        },
     }
 
-    print(f"unet={unet} steps={steps} cfg={cfg} shift={shift} frames={a.frames}")
+    print(f"unet={unet} size={W}x{H} steps={steps} cfg={cfg} shift={shift} frames={a.frames}")
     out, err = C.run(wf, 3600, poll=3)
     if err:
         print("失敗:", err)
         return 1
-
     moved = C.stash(C.collect(out, "gifs"))
     print("生成:", moved)
     for _v in moved:
-        subprocess.run([sys.executable, str(Path(__file__).parent / "discord_notifier.py"),
-                        str(C.RAW / _v), a.motion], check=False)
+        subprocess.run(
+            [sys.executable, str(Path(__file__).parent / "discord_notifier.py"), str(C.RAW / _v), a.motion],
+            check=False,
+        )
     return 0
 
 
