@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""実機のノード定義とファイル名を照合する。"""
+"""実機のノード定義とコアファイル名を照合する（3段階オンデマンド起動対応）。"""
 import sys
 from pathlib import Path
 import requests
@@ -23,7 +23,6 @@ def _pick_ckpt() -> str:
 NEEDED = {
     "UNETLoader": ["unet_name", "weight_dtype"],
     "CLIPLoader": ["clip_name", "type"],
-    "CLIPVisionLoader": ["clip_name"],
     "VAELoader": ["vae_name"],
     "LoadImage": ["image"],
     "CheckpointLoaderSimple": ["ckpt_name"],
@@ -36,63 +35,52 @@ NEEDED = {
         "model", "positive", "negative", "latent_image", "seed", "steps",
         "cfg", "sampler_name", "scheduler", "denoise",
     ],
-    "KSamplerAdvanced": [
-        "model", "positive", "negative", "latent_image", "noise_seed",
-        "steps", "cfg", "sampler_name", "scheduler", "start_at_step",
-        "end_at_step", "add_noise", "return_with_leftover_noise",
-    ],
     "VAEDecode": ["samples", "vae"],
     "VAEDecodeTiled": ["samples", "vae", "tile_size", "overlap"],
     "SaveImage": ["filename_prefix", "images"],
     "TextEncodeQwenImageEditPlus": ["clip", "prompt"],
     "Wan22ImageToVideoLatent": ["vae", "width", "height", "length", "batch_size", "start_image"],
-    "WanImageToVideo": [
-        "positive", "negative", "vae", "clip_vision_output",
-        "start_image", "width", "height", "length", "batch_size",
-    ],
     "ModelSamplingSD3": ["model", "shift"],
     "ModelSamplingAuraFlow": ["model", "shift"],
     "VHS_VideoCombine": ["images", "frame_rate", "filename_prefix", "format", "save_output"],
 }
 
+# Stage 1 (core) で必須のモデルのみ厳格検査
 FILES = {
     ("UNETLoader", "unet_name"): [
         "qwen_image_edit_2509_fp8_e4m3fn.safetensors",
-        "wan2.2_ti2v_5B_fp16.safetensors",
     ],
     ("CLIPLoader", "clip_name"): [
         "qwen_2.5_vl_7b_fp8_scaled.safetensors",
-        "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
     ],
-    ("CLIPVisionLoader", "clip_name"): ["clip_vision_h.safetensors"],
     ("CheckpointLoaderSimple", "ckpt_name"): [_pick_ckpt()],
-    ("VAELoader", "vae_name"): ["qwen_image_vae.safetensors", "wan2.2_vae.safetensors"],
+    ("VAELoader", "vae_name"): ["qwen_image_vae.safetensors"],
     ("LoraLoader", "lora_name"): [
         "aidmaNSFWunlock-FLUX-V0.2.safetensors",
         "MS_Nude_Style_Flux_V2.safetensors",
         "remove-clothes.safetensors",
     ],
     ("LoraLoaderModelOnly", "lora_name"): [
-        "aidmaNSFWunlock-FLUX-V0.2.safetensors",
-        "MS_Nude_Style_Flux_V2.safetensors",
         "remove-clothes.safetensors",
     ],
 }
 
+# オンデマンド取得（Stage 3 video）および高速化LoRAは任意枠
 OPTIONAL_FILES = {
     ("UNETLoader", "unet_name"): [
-        "qwen_image_edit_2511_fp8mixed.safetensors",
-        "qwen_image_fp8_e4m3fn.safetensors",
+        "wan2.2_ti2v_5B_fp16.safetensors",
         "Wan2_2-TI2V-5B-Turbo_fp16.safetensors",
-        "wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors",
-        "wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors",
+        "qwen_image_edit_2511_fp8mixed.safetensors",
+    ],
+    ("CLIPLoader", "clip_name"): [
+        "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+    ],
+    ("VAELoader", "vae_name"): [
+        "wan2.2_vae.safetensors",
     ],
     ("LoraLoaderModelOnly", "lora_name"): [
         "Qwen-Image-Edit-2509-Lightning-4steps-V1.0-bf16.safetensors",
         "Hyper-FLUX.1-dev-8steps-lora.safetensors",
-        "nsfw_qwen_21.safetensors",
-        "wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
-        "wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
     ],
 }
 
@@ -139,7 +127,6 @@ def check_files(mapping: dict, fatal: bool) -> None:
                     print(f"❌ ファイル未認識: {cls}.{field} に {name}")
                     bad += 1
                 else:
-                    print(f"⚠ 任意ファイル無し: {name}")
                     warn += 1
 
 
@@ -147,8 +134,8 @@ check_files(FILES, True)
 check_files(OPTIONAL_FILES, False)
 
 if warn:
-    print(f"⚠ 任意 {warn} 件（起動は可）")
+    print(f"💡 オンデマンド未取得モデル {warn} 件（メニュー選択時に自動取得）")
 if bad:
-    print(f"\n❌ 不整合 {bad} 件")
+    print(f"\n❌ コア不整合 {bad} 件")
     sys.exit(1)
-print("✅ 整合OK")
+print("✅ コア整合OK")
