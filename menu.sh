@@ -2,10 +2,20 @@
 set -uo pipefail
 cd /workspace/Project-Dystopia-Core || exit 1
 
-VENV_PY=$(find /workspace/ComfyUI /workspace/runpod-slim -maxdepth 3 -name python3 -path '*/.venv*/bin/python3' 2>/dev/null | head -n1)
-SYS_PY=/usr/local/bin/python3
-[ -x "$SYS_PY" ] || SYS_PY=$(command -v python3)
-PY="${VENV_PY:-$SYS_PY}"
+resolve_py() {
+  local cand
+  for cand in \
+    $(find -L /workspace/ComfyUI /workspace/runpod-slim /opt -maxdepth 5 -name python3 -path '*/bin/python3' 2>/dev/null) \
+    /usr/local/bin/python3 "$(command -v python3)"; do
+    if [ -x "$cand" ] && "$cand" -c "import torch" >/dev/null 2>&1; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  [ -x /usr/local/bin/python3 ] && echo /usr/local/bin/python3 || command -v python3
+}
+
+PY=$(resolve_py)
 LLM_PY="$PY"
 
 RAW=out/raw
@@ -97,15 +107,15 @@ pick_raw() {
 
 while true; do
   hr
-  echo " Project Dystopia メニュー（⚡高速化 ＆ 日本語ダメ出し対応）"
+  echo " Project Dystopia メニュー（3段階オンデマンド最速版）"
   hr
-  echo "  1) 短い日本語1行からシチュエーション登録"
-  echo " 11) 長文物語ファイル（data/stories/）を選んで4段階成形 ★"
+  echo "  1) 短い日本語1行からシチュエーション登録 [初回のみLLM取得]"
+  echo " 11) 長文物語ファイル（data/stories/）を選んで4段階成形 ★ [初回のみLLM取得]"
   echo "  2) 静止画を出す（土台生成：⚡8step高速 / 💎28step標準）"
-  echo "  3) 画像をダメ出し修正 / 服ズラし（⚡4step爆速 / 💎20step高品質）★"
+  echo "  3) 画像をダメ出し修正 / 差分編集（⚡4step爆速 / 💎20step高品質）★"
   echo "  4) 2〜3人を合成 / 衣装リファレンス合成（⚡6step爆速 / 💎24step）"
-  echo "  5) 動画にする（⚡下書き・高速確認 81フレーム）"
-  echo "  6) 動画にする（💎本番・高品質 121フレーム）"
+  echo "  5) 動画にする（⚡下書き・高速確認 81f）[初回のみ動画モデル取得]"
+  echo "  6) 動画にする（💎本番・高品質 121f）[初回のみ動画モデル取得]"
   echo "  7) 一覧を見る"
   echo "  8) 採用 / 不採用"
   echo "  9) 状態（GPU・件数）"
@@ -132,7 +142,7 @@ while true; do
       [ -n "$b" ] || { echo "ブロックがありません。先に1)または11)を実行してください"; pause; continue; }
       read -rp "枚数 [3]: " n; n=${n:-3}
       read -rp "最初から露出強めにする? [y/N]: " nd
-      echo "  1) ⚡高速8stepで構図ガチャ（約6秒/枚）  2) 💎標準28stepで高精細（約22秒/枚）"
+      echo "  1) ⚡高速8stepで構図ガチャ（目安6秒/枚）  2) 💎標準28stepで高精細（目安22秒/枚）"
       read -rp "速度モード [1]: " sp; sp=${sp:-1}
       args=(--n "$n")
       [ "$nd" = "y" ] && args+=(--unlock --nude 0.9)
@@ -151,8 +161,8 @@ while true; do
         read -rp "どちらを使う? [1/2]: " stg
         [ "$stg" = "2" ] && ins="$e2" || ins="$e1"
       else
-        echo "どこをどう直したいですか？（日本語でそのまま入力OK・全脱衣のみなら空Enter）"
-        echo "例: 背景と服はそのままで、表情を無表情に変えて片方のブラだけ下にずらして"
+        echo "どこをどう直したいですか？（日本語でそのまま入力OK・英語入力ならLLM不要で即時実行）"
+        echo "例: 背景と服はそのままで、表情を無表情に変えて片側だけずらして"
         read -rp "指示: " raw_ins
         if [ -n "$raw_ins" ]; then
           ins=$("$LLM_PY" scripts/jp_translate.py --mode edit "$raw_ins") || { pause; continue; }
@@ -160,9 +170,9 @@ while true; do
           ins=""
         fi
       fi
-      echo "  1) 着衣を維持して指定箇所だけ修正  2) 服を全部脱がせる（remove-clothes LoRA）"
+      echo "  1) 着衣を維持して指定箇所だけ修正  2) 服を全部外す（remove-clothes LoRA）"
       read -rp "衣装モード [1]: " m; m=${m:-1}
-      echo "  1) ⚡爆速4stepで確認（約8秒）  2) 💎高品質20stepで仕上げ（約65秒）"
+      echo "  1) ⚡爆速4stepで確認（目安8秒）  2) 💎高品質20stepで仕上げ（目安65秒）"
       read -rp "速度モード [1]: " qm; qm=${qm:-1}
       eargs=()
       [ "$m" = "2" ] && eargs+=(--lora)
@@ -175,7 +185,7 @@ while true; do
       read -rp "参照画像のパス（例: out/ref/dress.png）: " ref
       read -rp "どう合成する?（日本語OK 例: 2枚目の衣装を1枚目の女性に着せて）: " raw_ins
       ins=$("$LLM_PY" scripts/jp_translate.py --mode compose "$raw_ins") || { pause; continue; }
-      echo "  1) ⚡爆速6stepで確認（約10秒）  2) 💎高品質24stepで仕上げ（約75秒）"
+      echo "  1) ⚡爆速6stepで確認（目安10秒）  2) 💎高品質24stepで仕上げ（目安75秒）"
       read -rp "速度モード [1]: " qm; qm=${qm:-1}
       cargs=()
       [ "$qm" = "2" ] && cargs+=(--hq)
@@ -188,9 +198,10 @@ while true; do
       if [ -n "$pr" ]; then
         mo=$(sed -n '3p' "$pr"); echo "使用モーション: $mo"
       else
-        read -rp "動き（日本語OK 例: ゆっくり呼吸しながら胸が弾んで腰が揺れる）: " raw_mo
+        read -rp "動き（日本語OK 例: ゆっくり呼吸しながら胸が弾んで揺れる）: " raw_mo
         mo=$("$LLM_PY" scripts/jp_translate.py --mode motion "$raw_mo") || { pause; continue; }
       fi
+      bash scripts/provision.sh video || { pause; continue; }
       "$PY" scripts/wan5b_i2v.py "$r" "$mo" --fast --frames 81
       pause ;;
     6)
@@ -200,9 +211,10 @@ while true; do
       if [ -n "$pr" ]; then
         mo=$(sed -n '3p' "$pr"); echo "使用モーション: $mo"
       else
-        read -rp "動き（日本語OK 例: ゆっくり呼吸しながら胸が弾んで腰が揺れる）: " raw_mo
+        read -rp "動き（日本語OK 例: ゆっくり呼吸しながら胸が弾んで揺れる）: " raw_mo
         mo=$("$LLM_PY" scripts/jp_translate.py --mode motion "$raw_mo") || { pause; continue; }
       fi
+      bash scripts/provision.sh video || { pause; continue; }
       "$PY" scripts/wan5b_i2v.py "$r" "$mo" --frames 121
       pause ;;
     7)
