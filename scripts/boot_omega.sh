@@ -27,7 +27,6 @@ resolve_py() {
 PY=$(resolve_py)
 ROOT=/workspace/Project-Dystopia-Core
 RUNLOG="/workspace/logs/comfy_$(date +%H%M%S).log"
-PORT=8188
 mkdir -p /workspace/logs
 
 fail() { echo "❌ $1"; exit "${2:-1}"; }
@@ -35,14 +34,46 @@ fail() { echo "❌ $1"; exit "${2:-1}"; }
 "$PY" -c 'import torch;assert torch.cuda.is_available()' 2>/dev/null || fail "CUDA不可 ($PY)"
 pkill -f "llama_cpp.server" 2>/dev/null || true
 
-alive() { curl -sf --max-time 3 "http://127.0.0.1:$PORT/system_stats" >/dev/null 2>&1; }
+# RunPod Template 4.2.1 の auth_proxy (8188外向き / 18188内向き) を自動判別
+PORT=8188
+LISTEN_ADDR="0.0.0.0"
+detect_comfy_target() {
+  if pgrep -f "auth_proxy\.py" >/dev/null 2>&1 \
+     || pgrep -af "main\.py" 2>/dev/null | grep -q "18188"; then
+    PORT=18188
+    LISTEN_ADDR="127.0.0.1"
+    return
+  fi
+  if "$PY" -c "import requests,sys; r=requests.get('http://127.0.0.1:18188/system_stats',timeout=2); sys.exit(0 if r.status_code==200 and 'devices' in r.json() else 1)" 2>/dev/null; then
+    PORT=18188
+    LISTEN_ADDR="127.0.0.1"
+    return
+  fi
+  if "$PY" -c "import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(0 if s.connect_ex(('127.0.0.1',8188))==0 else 1)" 2>/dev/null \
+     && ! pgrep -af "main\.py" 2>/dev/null | grep -q "8188"; then
+    PORT=18188
+    LISTEN_ADDR="127.0.0.1"
+    return
+  fi
+  PORT=8188
+  LISTEN_ADDR="0.0.0.0"
+}
+
+detect_comfy_target
+COMFY_URL="http://127.0.0.1:$PORT"
+echo "$COMFY_URL" > /workspace/.comfy_url
+echo "🔌 ComfyUI内部APIターゲット: $COMFY_URL (listen=$LISTEN_ADDR)"
+
+alive() {
+  "$PY" -c "import requests,sys; r=requests.get('$COMFY_URL/system_stats',timeout=3); sys.exit(0 if r.status_code==200 and 'devices' in r.json() else 1)" 2>/dev/null
+}
 
 port_busy() {
   "$PY" -c "import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(0 if s.connect_ex(('127.0.0.1',$PORT))==0 else 1)" 2>/dev/null
 }
 
-kill_port_holder() {
-  # /proc から TCP PORT を LISTEN している実PIDを特定して停止（PID 1 と自分は除外）
+kill_comfy_only() {
+  # auth_proxy.py には一切触れず、ComfyUI(main.py) と対象PORT(18188等)の実プロセスのみ停止
   "$PY" - "$PORT" <<'PYEOF'
 import os, signal, sys, time
 from pathlib import Path
@@ -59,9 +90,6 @@ for fn in ("/proc/net/tcp", "/proc/net/tcp6"):
         if len(cols) > 9 and cols[1].upper().endswith(hex_port) and cols[3] == "0A":
             inodes.add(cols[9])
 
-if not inodes:
-    sys.exit(0)
-
 me = {1, os.getpid(), os.getppid()}
 pids = set()
 for proc in Path("/proc").iterdir():
@@ -70,51 +98,59 @@ for proc in Path("/proc").iterdir():
     pid = int(proc.name)
     if pid in me:
         continue
-    fd_dir = proc / "fd"
     try:
-        for fd in fd_dir.iterdir():
-            try:
-                target = os.readlink(fd)
-                if target.startswith("socket:[") and target[8:-1] in inodes:
-                    pids.add(pid)
-                    break
-            except OSError:
-                continue
+        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "ignore")
     except OSError:
         continue
+    if "auth_proxy.py" in cmd:
+        continue
+    if "main.py" in cmd and ("ComfyUI" in cmd or "--port" in cmd or "--listen" in cmd):
+        pids.add(pid)
+        continue
+    if inodes:
+        try:
+            for fd in (proc / "fd").iterdir():
+                try:
+                    target = os.readlink(fd)
+                    if target.startswith("socket:[") and target[8:-1] in inodes:
+                        pids.add(pid)
+                        break
+                except OSError:
+                    continue
+        except OSError:
+            continue
 
 for pid in sorted(pids):
     try:
-        cmd = (Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "ignore")).strip()
-        print(f"  🔄 Port {port} 占有プロセス停止: PID={pid} ({cmd[:80]})")
+        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "ignore").strip()
+        print(f"  🔄 ComfyUIプロセス停止: PID={pid} ({cmd[:80]})")
         os.kill(pid, signal.SIGTERM)
     except OSError:
         pass
 
-time.sleep(3)
-for pid in sorted(pids):
-    try:
-        os.kill(pid, 0)
-        os.kill(pid, signal.SIGKILL)
-    except OSError:
-        pass
+if pids:
+    time.sleep(3)
+    for pid in sorted(pids):
+        try:
+            os.kill(pid, 0)
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
 PYEOF
-  if command -v fuser >/dev/null 2>&1; then
-    fuser -k -9 "${PORT}/tcp" >/dev/null 2>&1 || true
-  fi
 }
 
 restart_comfy() {
-  kill_port_holder
-  for _ in $(seq 1 10); do
+  kill_comfy_only
+  for _ in $(seq 1 8); do
     port_busy || break
     sleep 1
   done
 
   if port_busy; then
-    echo "  ⏳ Port ${PORT} が自動復旧中のため待機..."
+    echo "  ⏳ Port ${PORT} がテンプレート側で自動復旧中のため待機..."
   else
-    ( cd "$COMFY" && nohup "$PY" main.py --listen 0.0.0.0 --port "$PORT" > "$RUNLOG" 2>&1 & )
+    ( cd "$COMFY" && nohup "$PY" main.py --listen "$LISTEN_ADDR" --port "$PORT" \
+        --output-directory /workspace/ComfyUI/output > "$RUNLOG" 2>&1 & )
   fi
 
   for i in $(seq 1 60); do
@@ -126,7 +162,7 @@ restart_comfy() {
 
 if [ "$RELOAD_ONLY" -eq 1 ]; then
   restart_comfy || { tail -n 25 "$RUNLOG" 2>/dev/null; fail "ComfyUI再読込失敗" 3; }
-  curl -sf -X POST "http://127.0.0.1:$PORT/free" -H 'Content-Type: application/json' \
+  curl -sf -X POST "$COMFY_URL/free" -H 'Content-Type: application/json' \
     -d '{"unload_models":true,"free_memory":true}' >/dev/null 2>&1 || true
   echo "✅ ComfyUI モデル再読込完了"
   exit 0
@@ -135,7 +171,7 @@ fi
 FREE=$(df -BG --output=avail /workspace | tail -1 | tr -dc '0-9')
 [ "${FREE:-0}" -ge 10 ] || fail "空き ${FREE}GB。10GB以上必要"
 
-curl -sf -X POST "http://127.0.0.1:$PORT/free" -H 'Content-Type: application/json' \
+curl -sf -X POST "$COMFY_URL/free" -H 'Content-Type: application/json' \
   -d '{"unload_models":true,"free_memory":true}' >/dev/null 2>&1 || true
 sleep 2
 
@@ -152,34 +188,34 @@ if ! "$PY" -c "import yaml;yaml.safe_load(open('$YML'))" 2>/dev/null; then
   NEED_RELOAD=1
 fi
 
-try_nodes() { "$PY" "$ROOT/scripts/preflight_nodes.py"; }
+try_nodes() { COMFY_URL="$COMFY_URL" "$PY" "$ROOT/scripts/preflight_nodes.py"; }
 
 if alive && [ "$NEED_RELOAD" -eq 0 ]; then
-  echo "  既存ComfyUIを検出"
+  echo "  既存ComfyUIを検出 ($COMFY_URL)"
 else
-  echo "--- ComfyUI 起動/再読込 ---"
+  echo "--- ComfyUI 起動/再読込 ($COMFY_URL) ---"
   restart_comfy || { tail -n 30 "$RUNLOG" 2>/dev/null; fail "起動失敗 $RUNLOG" 3; }
 fi
 
-curl -sf "http://127.0.0.1:$PORT/system_stats" | "$PY" -c \
+curl -sf "$COMFY_URL/system_stats" | "$PY" -c \
   'import json,sys;d=json.load(sys.stdin);print("  GPU:",d["devices"][0]["name"])' || fail "stats不可" 3
 
 if try_nodes; then
   echo "  ノード・コアモデル照合OK"
 else
   echo "--- 追加ノード・モデル反映のためComfyUIを再読込 ---"
-  restart_comfy || fail "再読込失敗" 3
+  restart_comfy || { tail -n 30 "$RUNLOG" 2>/dev/null; fail "再読込失敗" 3; }
   try_nodes || fail "ノード・モデル不整合が解消しません（上の❌を確認してください）" 5
 fi
 
-curl -sf -X POST "http://127.0.0.1:$PORT/free" -H 'Content-Type: application/json' \
+curl -sf -X POST "$COMFY_URL/free" -H 'Content-Type: application/json' \
   -d '{"unload_models":true,"free_memory":true}' >/dev/null 2>&1 || true
 sleep 2
 
 echo "--- スモークテスト（最小1枚生成） ---"
-"$PY" "$ROOT/scripts/smoke_flux.py" || fail "スモーク失敗" 4
+COMFY_URL="$COMFY_URL" "$PY" "$ROOT/scripts/smoke_flux.py" || fail "スモーク失敗" 4
 
-curl -sf -X POST "http://127.0.0.1:$PORT/free" -H 'Content-Type: application/json' \
+curl -sf -X POST "$COMFY_URL/free" -H 'Content-Type: application/json' \
   -d '{"unload_models":true,"free_memory":true}' >/dev/null 2>&1 || true
 sleep 2
 
