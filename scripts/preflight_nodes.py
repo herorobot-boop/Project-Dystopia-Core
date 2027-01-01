@@ -1,10 +1,32 @@
 #!/usr/bin/env python3
-"""実機のノード定義とコアファイル名を照合する（3段階オンデマンド起動対応）。"""
+"""実機のノード定義とコアファイル名を照合する（内部ポート18188/8188自動判別・3段階起動対応）。"""
+import os
 import sys
 from pathlib import Path
 import requests
 
-BASE = "http://127.0.0.1:8188"
+
+def _resolve_base() -> str:
+    cands = []
+    if os.environ.get("COMFY_URL"):
+        cands.append(os.environ["COMFY_URL"].strip().rstrip("/"))
+    uf = Path("/workspace/.comfy_url")
+    if uf.is_file():
+        u = uf.read_text(errors="ignore").strip().rstrip("/")
+        if u:
+            cands.append(u)
+    cands.extend(["http://127.0.0.1:18188", "http://127.0.0.1:8188"])
+    for u in dict.fromkeys(cands):
+        try:
+            r = requests.get(f"{u}/system_stats", timeout=3)
+            if r.status_code == 200 and "devices" in r.json():
+                return u
+        except Exception:
+            continue
+    return cands[0] if cands else "http://127.0.0.1:18188"
+
+
+BASE = _resolve_base()
 CKPT_DIR = Path("/workspace/ComfyUI/models/checkpoints")
 CKPTS = (
     "fluxed_up_13.1_fp8.safetensors",
@@ -83,7 +105,7 @@ warn = 0
 try:
     info = requests.get(f"{BASE}/object_info", timeout=120).json()
 except Exception as e:
-    print("object_info 取得失敗:", e)
+    print(f"object_info 取得失敗 ({BASE}):", e)
     sys.exit(1)
 
 for cls, inputs in NEEDED.items():
@@ -132,4 +154,4 @@ if warn:
 if bad:
     print(f"\n❌ コア不整合 {bad} 件")
     sys.exit(1)
-print("✅ コア整合OK")
+print(f"✅ コア整合OK ({BASE})")
