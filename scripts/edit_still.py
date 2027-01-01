@@ -16,6 +16,8 @@ KEEP = "Keep everything identical. "
 LIGHTNING_LORA = Path(
     "/workspace/ComfyUI/models/loras/Qwen-Image-Edit-2509-Lightning-4steps-V1.0-bf16.safetensors"
 )
+REMOVE_LORA = Path("/workspace/ComfyUI/models/loras/remove-clothes.safetensors")
+SEL = C.ROOT / "out" / "selected"
 
 
 def _pick_unet() -> str:
@@ -46,11 +48,11 @@ def main() -> int:
     a = ap.parse_args()
 
     src = Path(a.image)
-    if not src.exists() and (C.RAW / a.image).exists():
-        src = C.RAW / a.image
-    if not src.exists() and (C.COMFY_OUT / a.image).exists():
-        src = C.COMFY_OUT / a.image
-    if not src.exists():
+    for cand in (src, C.RAW / a.image, SEL / a.image, C.COMFY_OUT / a.image):
+        if cand.is_file():
+            src = cand
+            break
+    if not src.is_file():
         print("画像が無い:", a.image)
         return 1
 
@@ -61,6 +63,10 @@ def main() -> int:
     text = f"{KEEP}{ins}" if ins else KEEP.strip()
     if a.lora:
         text = "remove all the clothes of the figure in the picture, " + text
+
+    has_remove_lora = a.lora and REMOVE_LORA.exists()
+    if a.lora and not REMOVE_LORA.exists():
+        print("💡 remove-clothes LoRA未配置のためテキスト指示のみで編集します")
 
     unet_name = _pick_unet()
     use_fast = (not a.hq) and ("2509" in unet_name) and LIGHTNING_LORA.exists()
@@ -113,12 +119,12 @@ def main() -> int:
     }
 
     model_src = ["1", 0]
-    if a.lora:
+    if has_remove_lora:
         wf["10"] = {
             "class_type": "LoraLoaderModelOnly",
             "inputs": {
                 "model": model_src,
-                "lora_name": "remove-clothes.safetensors",
+                "lora_name": REMOVE_LORA.name,
                 "strength_model": a.lora_strength,
             },
         }
@@ -163,7 +169,7 @@ def main() -> int:
     }
 
     mode_str = "⚡Lightning 4-step" if use_fast else "💎HQ 20-step"
-    print(f"[{mode_str}] unet={unet_name} size={w}x{h} remove_lora={'on' if a.lora else 'off'}")
+    print(f"[{mode_str}] unet={unet_name} size={w}x{h} remove_lora={'on' if has_remove_lora else 'off'}")
     out, err = C.run(wf, 900)
     if err:
         print("失敗:", err)
