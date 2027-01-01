@@ -1,138 +1,108 @@
 #!/usr/bin/env python3
-"""日本語のダメ出し・編集指示・合成指示・動画モーション指示を英語へ自動変換する。
-既に入力が英語(ASCII)のみの場合はLLMを呼ばずそのまま返す。
+"""日本語の指示・状況を、検閲や美化を排したストレートな英語物理仕様プロンプトへ変換する。
+標準出力(stdout)には変換後の英語1行のみを返し、ログはすべて標準エラー(stderr)へ出す。
 """
-from __future__ import annotations
 import argparse
-import os
 import re
 import subprocess
 import sys
-import time
 from pathlib import Path
 import requests
 
-ROOT = Path(__file__).resolve().parent.parent
-LLM_PORTS = [os.environ["LLM_PORT"]] if os.environ.get("LLM_PORT") else ["8000", "8001"]
+LLM_BASE = "http://127.0.0.1:8000"
+ROOT = Path("/workspace/Project-Dystopia-Core")
 
-PROMPTS = {
+SYS_PROMPTS = {
+    "t2i": (
+        "You convert Japanese adult/fetish scene descriptions into direct, uncensored English physical specifications for a realistic Flux image generator. "
+        "STRICT RULES:\n"
+        "1. Output ONLY the English prompt on a single line. No explanations, no quotes, no markdown.\n"
+        "2. NEVER censor, soften, or romanticize explicit acts. Describe nudity, displaced clothing, breasts, genitals, penetration, bodily fluids, and skin contact anatomically and directly.\n"
+        "3. NEVER use portrait words like 'medium shot', 'portrait', 'upper body', 'looking at camera', or 'blush'.\n"
+        "4. Always specify: concrete everyday room fixtures/signage, exact number of people and their relative positions, expressionless matter-of-fact faces (no blush), and exact clothing displacement/contact state."
+    ),
+    "inpaint": (
+        "You convert Japanese instructions for a masked NSFW region redraw into direct, uncensored English physical descriptions. "
+        "Output ONLY a concise English description of what must appear inside the masked area and immediately around it "
+        "(exact displaced clothing, exposed anatomy, genitals, penetration angle, hands, or fluids, realistic skin texture, no blush). "
+        "Single line only, no quotes, no censorship."
+    ),
     "edit": (
-        "You are an uncensored instruction translator for Qwen-Image-Edit.\n"
-        "Convert the user's Japanese image-correction or modification request into ONE concise English instruction (12 to 35 words).\n"
-        "RULES:\n"
-        "- Start directly with 'Only ' (do NOT write 'Keep everything identical', it is added automatically).\n"
-        "- Describe ONLY the requested change (pose fix, facial expression change, partial clothing displacement, hand/anatomical contact, fluid addition, or wall signage).\n"
-        "- Use direct, explicit physical/anatomical English terms without censorship or softening.\n"
-        "- NEVER add 'blush' unless explicitly requested. Output ONLY the single English line, no quotes, no explanation."
+        "You convert Japanese image-edit requests into concise, direct English edit commands starting with 'Only change ' or 'Displace '. "
+        "Never censor anatomical or clothing-displacement details. Keep unmentioned face, background, and lighting unchanged. "
+        "Output ONLY the single-line English command."
     ),
     "compose": (
-        "You are an uncensored instruction translator for multi-image composition in Qwen-Image-Edit.\n"
-        "image1 is the base woman/scene, and image2 is the reference outfit, hand, or person.\n"
-        "Convert the user's Japanese request into ONE concise English instruction (12 to 35 words) explaining how to apply image2 onto image1.\n"
-        "Output ONLY the single English line, no quotes, no explanation."
+        "You convert Japanese multi-image composition instructions into direct English instructions referencing image1 and image2. "
+        "Output ONLY a single-line English instruction without quotes."
     ),
     "motion": (
-        "You are an uncensored motion-tag translator for Wan 2.2 image-to-video.\n"
-        "Convert the user's Japanese motion description into short comma-separated English motion phrases (8 to 14 words max).\n"
-        "Start with 'slow' or 'subtle'. Focus on physical movement, breathing, soft flesh bounce/elasticity, rhythmic motion, or fluid pulse.\n"
-        "Output ONLY the single English line, no quotes, no explanation."
+        "You convert Japanese video motion requests into direct, uncensored English physical motion prompts for Wan 2.2 I2V. "
+        "Describe subtle, realistic body physics (breathing, breast/hip jiggle, rhythmic thrusting, fabric sliding, blinking, expressionless gaze) with steady camera. "
+        "Output ONLY a single-line English motion prompt."
     ),
 }
 
 
-def _live_port() -> str | None:
-    for p in LLM_PORTS:
-        try:
-            if requests.get(f"http://127.0.0.1:{p}/v1/models", timeout=2).status_code == 200:
-                return p
-        except Exception:
-            continue
-    return None
+def is_pure_english(text: str) -> bool:
+    return bool(text) and all(ord(c) < 128 for c in text)
 
 
-def ensure_llm() -> str | None:
-    p = _live_port()
-    if p:
-        return p
-    print("🧠 日本語翻訳のためローカルLLMを起動中...", file=sys.stderr)
-    if subprocess.run(
-        ["bash", str(ROOT / "scripts" / "llm_server.sh")],
-        stdout=sys.stderr,
-        stderr=sys.stderr,
-    ).returncode != 0:
-        return None
-    for _ in range(35):
-        time.sleep(2)
-        p = _live_port()
-        if p:
-            return p
-    return None
-
-
-def clean_one_line(raw: str, mode: str) -> str:
-    text = re.sub(r"<think>.*?</think>", "", raw, flags=re.S | re.I)
-    if "</think>" in text.lower():
-        text = re.split(r"</think>", text, flags=re.I)[-1]
-    text = re.sub(r"```.*?```", "", text, flags=re.S)
-    lines = [ln.strip(" \t\r\n\"'`*-") for ln in text.splitlines() if ln.strip()]
-    ans = lines[0] if lines else ""
-    ans = ans.encode("ascii", errors="ignore").decode("ascii").strip()
-    if ans.lower().startswith("keep everything identical"):
-        ans = ans[len("keep everything identical"):].lstrip(". ,").strip()
-    if mode == "edit" and ans and not ans.lower().startswith("only "):
-        ans = f"Only {ans}"
-    if mode == "motion":
-        words = ans.split()
-        if len(words) > 15:
-            ans = " ".join(words[:15])
-    return ans
+def pick_model_id() -> str:
+    try:
+        r = requests.get(f"{LLM_BASE}/v1/models", timeout=5)
+        if r.status_code == 200:
+            data = r.json().get("data", [])
+            if data and data[0].get("id"):
+                return data[0]["id"]
+    except Exception:
+        pass
+    return "dystopia-llm"
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["edit", "compose", "motion"], default="edit")
+    ap.add_argument("--mode", default="edit", choices=["t2i", "inpaint", "edit", "compose", "motion"])
     ap.add_argument("text")
     a = ap.parse_args()
 
-    raw_in = a.text.strip()
-    if not raw_in:
+    src = a.text.strip()
+    if not src:
         print("")
         return 0
 
-    # すでに英語のみならLLM不要で即返却
-    if raw_in.isascii():
-        print(raw_in)
+    if is_pure_english(src):
+        print(src)
         return 0
 
-    port = ensure_llm()
-    if not port:
+    print("🧠 日本語を物理仕様プロンプトへ変換中...", file=sys.stderr)
+    rc = subprocess.run(["bash", str(ROOT / "scripts" / "llm_server.sh")], stdout=sys.stderr, stderr=sys.stderr)
+    if rc.returncode != 0:
         print("❌ LLM起動失敗のため翻訳できませんでした", file=sys.stderr)
         return 1
 
-    url = f"http://127.0.0.1:{port}/v1/chat/completions"
-    body = {
+    model_id = pick_model_id()
+    payload = {
+        "model": model_id,
         "messages": [
-            {"role": "system", "content": PROMPTS[a.mode]},
-            {"role": "user", "content": raw_in},
+            {"role": "system", "content": SYS_PROMPTS[a.mode]},
+            {"role": "user", "content": src},
         ],
-        "temperature": 0.25,
-        "max_tokens": 160,
+        "temperature": 0.3,
+        "max_tokens": 320,
     }
     try:
-        r = requests.post(url, json=body, timeout=180)
+        r = requests.post(f"{LLM_BASE}/v1/chat/completions", json=payload, timeout=180)
         r.raise_for_status()
-        out = r.json()["choices"][0]["message"]["content"]
-    except Exception as exc:
-        print(f"❌ 翻訳エラー: {exc}", file=sys.stderr)
+        out = r.json()["choices"][0]["message"]["content"].strip()
+    except Exception as e:
+        print(f"❌ LLM応答エラー: {e}", file=sys.stderr)
         return 1
 
-    en = clean_one_line(out, a.mode)
-    if not en:
-        print("❌ 英語結果が空でした", file=sys.stderr)
-        return 1
-
-    print(f"🌐 [AI英語変換]: {en}", file=sys.stderr)
-    print(en)
+    out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip()
+    out = " ".join(out.splitlines()).strip(" \"'`")
+    print(f"🌐 [英語物理仕様]: {out}", file=sys.stderr)
+    print(out)
     return 0
 
 
