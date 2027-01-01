@@ -29,6 +29,11 @@ mkdir -p /workspace/models/llm /workspace/logs /workspace/Project-Dystopia-Core/
 
 fail() { echo "❌ $1"; exit "${2:-1}"; }
 
+if [ "$STAGE" = "llm" ] && [ -f /workspace/models/llm/.ollama_ready ]; then
+  echo "  skip LLMはOllamaストアに登録済みです"
+  exit 0
+fi
+
 stage_of() {
   case "$1" in
     */models/llm/*) echo "llm" ;;
@@ -60,10 +65,18 @@ command -v git >/dev/null || fail "git が無い。git入りテンプレート�
 
 need=0
 missing_count=0
+if [ "$STAGE" = "core" ] || [ "$STAGE" = "all" ]; then
+  if [ ! -f "$COMFY/models/.active_flux.json" ]; then
+    need=$((need + 18253611008))
+    missing_count=$((missing_count + 1))
+  fi
+fi
+
 while IFS=$'\t' read -r url dest size sha; do
   [ -z "${url:-}" ] && continue
   st=$(stage_of "$dest")
   if [ "$STAGE" != "all" ] && [ "$STAGE" != "$st" ]; then continue; fi
+  if [ "$st" = "llm" ] && [ -f /workspace/models/llm/.ollama_ready ]; then continue; fi
   if is_ready "$dest" "$size"; then continue; fi
   missing_count=$((missing_count + 1))
   if [ "$size" != "*" ]; then
@@ -86,13 +99,17 @@ need_gb=$(( need / 1073741824 + headroom ))
 FREE=$(df -BG --output=avail /workspace | tail -1 | tr -dc '0-9')
 [ -n "$FREE" ] || fail "空き容量を判定できない"
 if [ "$need" -gt 0 ] && [ "$FREE" -lt "$need_gb" ]; then
-  fail "[stage=$STAGE] 不足分 約${need_gb}GB に対し空き ${FREE}GB。ディスク容量を増やすか不要ファイルを削除してください"
+  fail "[stage=$STAGE] 不足分 約${need_gb}GB に対し空き ${FREE}GB。ディスク容量を確認してください"
 fi
 echo "📦 [stage=$STAGE] 取得予定 約$(( need / 1073741824 ))GB / 空き ${FREE}GB"
 
 command -v aria2c >/dev/null || { apt-get update -qq && apt-get install -y -qq aria2 >/dev/null; }
 command -v ffmpeg  >/dev/null || apt-get install -y -qq ffmpeg >/dev/null
 command -v aria2c >/dev/null || fail "aria2c 導入失敗"
+
+if [ "$STAGE" = "core" ] || [ "$STAGE" = "all" ]; then
+  "$PY" /workspace/Project-Dystopia-Core/scripts/fetch_nsfw_ckpt.py || fail "本命Fluxモデルの調達失敗" 2
+fi
 
 if [ "$STAGE" = "core" ] || [ "$STAGE" = "video" ] || [ "$STAGE" = "all" ]; then
   VHS_DIR="$COMFY/custom_nodes/ComfyUI-VideoHelperSuite"
@@ -160,6 +177,7 @@ while IFS=$'\t' read -r url dest size sha; do
   [ -z "${url:-}" ] && continue
   st=$(stage_of "$dest")
   if [ "$STAGE" != "all" ] && [ "$STAGE" != "$st" ]; then continue; fi
+  if [ "$st" = "llm" ] && [ -f /workspace/models/llm/.ollama_ready ]; then continue; fi
 
   mkdir -p "$(dirname "$dest")"
   if is_ready "$dest" "$size"; then
@@ -169,9 +187,7 @@ while IFS=$'\t' read -r url dest size sha; do
 
   real_url=$(resolve_hf_url "$url" || true)
   if [ -z "$real_url" ] && [ "$st" = "llm" ]; then
-    echo "  ⚠ 主LLM URL応答なし。代替LLMミラーへ切替..."
     for alt in \
-      "https://huggingface.co/bartowski/Qwen2.5-14B-Instruct-abliterated-v2-GGUF/resolve/main/Qwen2.5-14B-Instruct-abliterated-v2-Q8_0.gguf" \
       "https://huggingface.co/Kujira/Underdog-Saluki-27B-1.0-MTP-Abliterated-GGUF/resolve/main/Underdog-Saluki-27B-1.0-IQ2-mix-MTP-abliterated.gguf"; do
       real_url=$(resolve_hf_url "$alt" || true)
       if [ -n "$real_url" ]; then
@@ -183,7 +199,7 @@ while IFS=$'\t' read -r url dest size sha; do
 
   if [ -z "$real_url" ]; then
     if is_soft_lora "$dest"; then
-      echo "  ⚠ 任意高速化LoRAの取得をスキップ（標準ステップで続行）: $(basename "$dest")"
+      echo "  ⚠ 任意高速化LoRAの取得をスキップ: $(basename "$dest")"
       continue
     fi
     fail "URL解決失敗 $(basename "$dest")"
@@ -209,6 +225,7 @@ while IFS=$'\t' read -r url dest size sha; do
   if [ "$STAGE" != "all" ] && [ "$STAGE" != "$st" ]; then continue; fi
 
   if [ "$st" = "llm" ]; then
+    [ -f /workspace/models/llm/.ollama_ready ] && continue
     llm_found=$(find /workspace/models/llm -maxdepth 1 -name '*.gguf' 2>/dev/null | head -n1)
     [ -n "$llm_found" ] || fail "LLMモデル欠落"
     s=$(stat -c%s "$llm_found")
