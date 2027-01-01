@@ -45,7 +45,6 @@ NEEDED = {
     "VHS_VideoCombine": ["images", "frame_rate", "filename_prefix", "format", "save_output"],
 }
 
-# Stage 1 (core) で必須のモデルのみ厳格検査
 FILES = {
     ("UNETLoader", "unet_name"): [
         "qwen_image_edit_2509_fp8_e4m3fn.safetensors",
@@ -58,14 +57,9 @@ FILES = {
     ("LoraLoader", "lora_name"): [
         "aidmaNSFWunlock-FLUX-V0.2.safetensors",
         "MS_Nude_Style_Flux_V2.safetensors",
-        "remove-clothes.safetensors",
-    ],
-    ("LoraLoaderModelOnly", "lora_name"): [
-        "remove-clothes.safetensors",
     ],
 }
 
-# オンデマンド取得（Stage 3 video）および高速化LoRAは任意枠
 OPTIONAL_FILES = {
     ("UNETLoader", "unet_name"): [
         "wan2.2_ti2v_5B_fp16.safetensors",
