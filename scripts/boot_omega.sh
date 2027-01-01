@@ -37,18 +37,86 @@ pkill -f "llama_cpp.server" 2>/dev/null || true
 
 alive() { curl -sf --max-time 3 "http://127.0.0.1:$PORT/system_stats" >/dev/null 2>&1; }
 
+port_busy() {
+  "$PY" -c "import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(0 if s.connect_ex(('127.0.0.1',$PORT))==0 else 1)" 2>/dev/null
+}
+
+kill_port_holder() {
+  # /proc から TCP PORT を LISTEN している実PIDを特定して停止（PID 1 と自分は除外）
+  "$PY" - "$PORT" <<'PYEOF'
+import os, signal, sys, time
+from pathlib import Path
+
+port = int(sys.argv[1])
+hex_port = f":{port:04X}"
+inodes = set()
+for fn in ("/proc/net/tcp", "/proc/net/tcp6"):
+    p = Path(fn)
+    if not p.exists():
+        continue
+    for line in p.read_text(errors="ignore").splitlines()[1:]:
+        cols = line.split()
+        if len(cols) > 9 and cols[1].upper().endswith(hex_port) and cols[3] == "0A":
+            inodes.add(cols[9])
+
+if not inodes:
+    sys.exit(0)
+
+me = {1, os.getpid(), os.getppid()}
+pids = set()
+for proc in Path("/proc").iterdir():
+    if not proc.name.isdigit():
+        continue
+    pid = int(proc.name)
+    if pid in me:
+        continue
+    fd_dir = proc / "fd"
+    try:
+        for fd in fd_dir.iterdir():
+            try:
+                target = os.readlink(fd)
+                if target.startswith("socket:[") and target[8:-1] in inodes:
+                    pids.add(pid)
+                    break
+            except OSError:
+                continue
+    except OSError:
+        continue
+
+for pid in sorted(pids):
+    try:
+        cmd = (Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "ignore")).strip()
+        print(f"  🔄 Port {port} 占有プロセス停止: PID={pid} ({cmd[:80]})")
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+
+time.sleep(3)
+for pid in sorted(pids):
+    try:
+        os.kill(pid, 0)
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+PYEOF
+  if command -v fuser >/dev/null 2>&1; then
+    fuser -k -9 "${PORT}/tcp" >/dev/null 2>&1 || true
+  fi
+}
+
 restart_comfy() {
-  local pids
-  pids=$(pgrep -f "main\.py" 2>/dev/null | awk '$1 != 1' || true)
-  if [ -n "$pids" ]; then
-    kill $pids 2>/dev/null || true
-    sleep 5
+  kill_port_holder
+  for _ in $(seq 1 10); do
+    port_busy || break
+    sleep 1
+  done
+
+  if port_busy; then
+    echo "  ⏳ Port ${PORT} が自動復旧中のため待機..."
+  else
+    ( cd "$COMFY" && nohup "$PY" main.py --listen 0.0.0.0 --port "$PORT" > "$RUNLOG" 2>&1 & )
   fi
-  # テンプレート側の監視プロセスが自動で再起動した場合はそれを再利用
-  if ! pgrep -f "main\.py" >/dev/null 2>&1; then
-    ( cd "$COMFY" && nohup "$PY" main.py --listen 0.0.0.0 --port "$PORT" \
-        --normalvram > "$RUNLOG" 2>&1 & )
-  fi
+
   for i in $(seq 1 60); do
     sleep 2
     alive && return 0
