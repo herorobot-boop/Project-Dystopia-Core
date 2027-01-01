@@ -48,16 +48,26 @@ def ensure_dirs() -> None:
 
 
 def stop_llm() -> bool:
+    alive = False
     try:
-        if requests.get(f"{LLM}/v1/models", timeout=2).status_code != 200:
-            return False
+        if requests.get(f"{LLM}/v1/models", timeout=2).status_code == 200:
+            alive = True
     except Exception:
-        return False
+        pass
+    if alive:
+        for m in ("dystopia-llm", "local"):
+            try:
+                requests.post(f"{LLM}/api/generate", json={"model": m, "keep_alive": 0}, timeout=4)
+            except Exception:
+                pass
+    subprocess.run(["pkill", "-f", "ollama serve"], check=False)
     subprocess.run(["pkill", "-f", "llama_cpp.server"], check=False)
-    for _ in range(15):
+    if not alive:
+        return False
+    for _ in range(12):
         time.sleep(1)
         try:
-            requests.get(f"{LLM}/v1/models", timeout=2)
+            requests.get(f"{LLM}/v1/models", timeout=1)
         except Exception:
             return True
     return True
@@ -137,7 +147,6 @@ def stash(names: list[str]) -> list[str]:
             shutil.move(str(src), str(dst))
             moved.append(dst.name)
             continue
-        # 出力先ディレクトリが異なる場合のAPI回収フォールバック
         try:
             q = urlencode({"filename": name, "type": "output"})
             r = requests.get(f"{base}/view?{q}", timeout=60)
