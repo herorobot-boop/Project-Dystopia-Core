@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -uo pipefail
+export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
 
 if curl -sf --max-time 2 http://127.0.0.1:8000/v1/models >/dev/null; then
   echo "  既存LLMを再利用"
@@ -42,9 +43,13 @@ if [ -z "$MODEL" ]; then
 fi
 [ -n "${MODEL:-}" ] && [ -f "$MODEL" ] || { echo "❌ LLMモデル(.gguf)が見つかりません: $LLM_DIR"; exit 1; }
 
-curl -sf -X POST "http://127.0.0.1:8188/free" \
-  -H 'Content-Type: application/json' \
-  -d '{"unload_models":true,"free_memory":true}' >/dev/null 2>&1 || true
+# ComfyUIの実働ポート(18188/8188)に対して確実にVRAM解放を発行
+for u in "$(cat /workspace/.comfy_url 2>/dev/null || true)" "http://127.0.0.1:18188" "http://127.0.0.1:8188"; do
+  [ -n "$u" ] || continue
+  curl -sf -X POST "$u/free" \
+    -H 'Content-Type: application/json' \
+    -d '{"unload_models":true,"free_memory":true}' >/dev/null 2>&1 || true
+done
 sleep 2
 
 pip_inst() {
@@ -54,9 +59,9 @@ pip_inst() {
 
 if ! "$PY" -c "import llama_cpp" 2>/dev/null; then
   echo "⚙️ [初回のみ] llama-cpp-python (CUDA wheel) を導入中..."
-  CUDA_TAG=$("$PY" -c "import torch; print('cu' + (torch.version.cuda or '12.4').replace('.','')[:3])" 2>/dev/null || echo "cu124")
+  CUDA_TAG=$("$PY" -c "import torch; print('cu' + (torch.version.cuda or '13.2').replace('.','')[:3])" 2>/dev/null || echo "cu132")
   installed=0
-  for tag in "$CUDA_TAG" cu124 cu121; do
+  for tag in "$CUDA_TAG" cu132 cu130 cu124 cu121; do
     if pip_inst --prefer-binary --only-binary=llama-cpp-python llama-cpp-python \
         --extra-index-url "https://abetlen.github.io/llama-cpp-python/whl/${tag}" \
         && "$PY" -c "import llama_cpp" 2>/dev/null; then
