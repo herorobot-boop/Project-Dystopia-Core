@@ -16,7 +16,6 @@ if [ ! -e /workspace/ComfyUI ] && [ -d /workspace/runpod-slim/ComfyUI ]; then
   echo "🔗 /workspace/ComfyUI -> /workspace/runpod-slim/ComfyUI リンク作成完了"
 fi
 
-# /usr/local/bin/python3 を直接参照する補助スクリプト向けの互換リンク
 if [ ! -x /usr/local/bin/python3 ] && command -v python3 >/dev/null 2>&1; then
   ln -sf "$(command -v python3)" /usr/local/bin/python3 2>/dev/null || true
 fi
@@ -57,7 +56,9 @@ for p in "$PY" "$SYS_PY"; do
 done
 
 echo "=== 1/5 台帳 → YAML ==="
-"$PY" scripts/import_tsv.py || exit 1
+if [ -f data/catalog.tsv ]; then
+  "$PY" scripts/import_tsv.py data/catalog.tsv || echo "  新規取り込みなし（既存YAMLで続行）"
+fi
 echo "=== 2/5 検品 ==="
 "$PY" scripts/validate.py || { echo "❌ 検品NG"; exit 1; }
 echo "=== 3/5 ブロック生成 ==="
