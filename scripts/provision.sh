@@ -233,10 +233,10 @@ while IFS=$'\t' read -r url dest size sha; do
   echo "  OK $(basename "$dest")"
 done < <(sed -e '$a\' "$MAN")
 
-# 動画モデルを後から追加した場合、ComfyUI側のモデル一覧に反映されているか確認し未認識ならリロード
 if [ "$STAGE" = "video" ] && [ "$downloaded_new" -gt 0 ]; then
-  if curl -sf --max-time 3 "http://127.0.0.1:8188/system_stats" >/dev/null 2>&1; then
-    if ! "$PY" -c 'import requests; d=requests.get("http://127.0.0.1:8188/object_info/UNETLoader",timeout=15).json(); assert "wan2.2_ti2v_5B_fp16.safetensors" in d["UNETLoader"]["input"]["required"]["unet_name"][0]' 2>/dev/null; then
+  COMFY_URL=$(cat /workspace/.comfy_url 2>/dev/null || echo "http://127.0.0.1:18188")
+  if curl -sf --max-time 3 "$COMFY_URL/system_stats" >/dev/null 2>&1; then
+    if ! "$PY" -c "import requests; d=requests.get('$COMFY_URL/object_info/UNETLoader',timeout=15).json(); assert 'wan2.2_ti2v_5B_fp16.safetensors' in d['UNETLoader']['input']['required']['unet_name'][0]" 2>/dev/null; then
       echo "🔄 追加した動画モデルをComfyUIに認識させるため再読込します..."
       bash /workspace/Project-Dystopia-Core/scripts/boot_omega.sh --reload-only
     fi
