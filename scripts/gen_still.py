@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""土台＆直接生成エンジン。
-- 証明写真誘発ワード(medium shot / 50mm portrait等)を除去し、画角プリセット(wide/two/tall/close)を先頭ロック
-- 古い単体LoRAの常時混入(0.35)を廃止(既定0.0)
-- FluxGuidance(2.2) + beta スケジューラ + 任意の --hires (1.4倍ディテール強化) 対応
-"""
+"""土台＆直接生成エンジン（画角ロック・証明写真ワード除去・Hires対応）。"""
 import argparse
 import json
 import re
