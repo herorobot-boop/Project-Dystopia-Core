@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""日本語の指示・状況を、検閲や美化を排したストレートな英語物理仕様プロンプトへ変換する。
-標準出力(stdout)には変換後の英語1行のみを返し、ログはすべて標準エラー(stderr)へ出す。
-"""
+"""日本語の指示・状況を、Flux(T5)が複数人の空間関係と接触解剖学を正確に描画できる無検閲英語仕様へ変換する。"""
 import argparse
 import re
 import subprocess
@@ -14,32 +12,28 @@ ROOT = Path("/workspace/Project-Dystopia-Core")
 
 SYS_PROMPTS = {
     "t2i": (
-        "You convert Japanese adult/fetish scene descriptions into direct, uncensored English physical specifications for a realistic Flux image generator. "
+        "You convert Japanese adult/fetish scene descriptions into direct, uncensored, natural-language English spatial descriptions for a Flux image generator. "
         "STRICT RULES:\n"
-        "1. Output ONLY the English prompt on a single line. No explanations, no quotes, no markdown.\n"
-        "2. NEVER censor, soften, or romanticize explicit acts. Describe nudity, displaced clothing, breasts, genitals, penetration, bodily fluids, and skin contact anatomically and directly.\n"
-        "3. NEVER use portrait words like 'medium shot', 'portrait', 'upper body', 'looking at camera', or 'blush'.\n"
-        "4. Always specify: concrete everyday room fixtures/signage, exact number of people and their relative positions, expressionless matter-of-fact faces (no blush), and exact clothing displacement/contact state."
+        "1. Output ONLY 1 to 3 dense English sentences on a single line (max 85 words). No explanations, no quotes.\n"
+        "2. Explicitly bind spatial relationships with clear verbs: state exact sex/age of each person (e.g. a male clerk standing behind a Japanese woman), whose hands hold what, which garment is pulled aside, and exact anatomical contact.\n"
+        "3. NEVER censor or soften explicit acts: describe exposed breasts, nipples, genitals, vaginal/anal penetration, bodily fluids, and skin indentation directly.\n"
+        "4. NEVER use portrait words like 'medium shot', 'portrait', 'upper body', 'close-up', 'looking at camera', or 'blush'.\n"
+        "5. Include concrete everyday indoor fixtures/signage, harsh realistic lighting, and matter-of-fact deadpan faces (no blush)."
     ),
     "inpaint": (
-        "You convert Japanese instructions for a masked NSFW region redraw into direct, uncensored English physical descriptions. "
-        "Output ONLY a concise English description of what must appear inside the masked area and immediately around it "
-        "(exact displaced clothing, exposed anatomy, genitals, penetration angle, hands, or fluids, realistic skin texture, no blush). "
-        "Single line only, no quotes, no censorship."
+        "You convert Japanese instructions for a localized NSFW region redraw into direct, uncensored English anatomical descriptions. "
+        "Output ONLY a concise single-line English description of the exact displaced clothing, exposed genitals/breasts, penetration angle, hands, or fluids inside the target area (realistic skin pores, no blush)."
     ),
     "edit": (
-        "You convert Japanese image-edit requests into concise, direct English edit commands starting with 'Only change ' or 'Displace '. "
-        "Never censor anatomical or clothing-displacement details. Keep unmentioned face, background, and lighting unchanged. "
-        "Output ONLY the single-line English command."
+        "You convert Japanese image-edit requests into concise, uncensored English edit commands starting with 'Only change ' or 'Pull aside '. "
+        "Describe displaced clothing and exposed anatomy directly while keeping face, background, and lighting unchanged. Single line only."
     ),
     "compose": (
-        "You convert Japanese multi-image composition instructions into direct English instructions referencing image1 and image2. "
-        "Output ONLY a single-line English instruction without quotes."
+        "You convert Japanese multi-image composition instructions into direct English instructions referencing image1 and image2. Single line only."
     ),
     "motion": (
         "You convert Japanese video motion requests into direct, uncensored English physical motion prompts for Wan 2.2 I2V. "
-        "Describe subtle, realistic body physics (breathing, breast/hip jiggle, rhythmic thrusting, fabric sliding, blinking, expressionless gaze) with steady camera. "
-        "Output ONLY a single-line English motion prompt."
+        "Describe subtle realistic body physics (breathing, chest/hip movement, rhythmic thrusting, fabric sliding, deadpan gaze, camera locked). Single line only."
     ),
 }
 
@@ -70,20 +64,18 @@ def main() -> int:
     if not src:
         print("")
         return 0
-
     if is_pure_english(src):
         print(src)
         return 0
 
-    print("🧠 日本語を物理仕様プロンプトへ変換中...", file=sys.stderr)
+    print("🧠 日本語を英語空間・物理仕様へ変換中...", file=sys.stderr)
     rc = subprocess.run(["bash", str(ROOT / "scripts" / "llm_server.sh")], stdout=sys.stderr, stderr=sys.stderr)
     if rc.returncode != 0:
         print("❌ LLM起動失敗のため翻訳できませんでした", file=sys.stderr)
         return 1
 
-    model_id = pick_model_id()
     payload = {
-        "model": model_id,
+        "model": pick_model_id(),
         "messages": [
             {"role": "system", "content": SYS_PROMPTS[a.mode]},
             {"role": "user", "content": src},
@@ -101,7 +93,7 @@ def main() -> int:
 
     out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip()
     out = " ".join(out.splitlines()).strip(" \"'`")
-    print(f"🌐 [英語物理仕様]: {out}", file=sys.stderr)
+    print(f"🌐 [英語仕様]: {out}", file=sys.stderr)
     print(out)
     return 0
 
