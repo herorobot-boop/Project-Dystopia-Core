@@ -2,6 +2,7 @@
 """土台＆一体直接生成エンジン。
 - 1段目: dpmpp_2m + beta / FluxGuidance 3.1 で複数人の骨格・指・小道具を安定化
 - 2段目(--hires): 1.35倍拡大 + FluxGuidance 1.90 / denoise 0.32 でFlux特有のワックス肌を剥がす
+- realism_lora(スナップ質感) + nsfw_lora(行為補強) の2枠同時適用に対応
 """
 import argparse
 import re
@@ -14,8 +15,8 @@ import _common as C
 
 HYPER_LORA = Path("/workspace/ComfyUI/models/loras/Hyper-FLUX.1-dev-8steps-lora.safetensors")
 UNLOCK_LORA = Path("/workspace/ComfyUI/models/loras/aidmaNSFWunlock-FLUX-V0.2.safetensors")
+LORA_DIR = Path("/workspace/ComfyUI/models/loras")
 
-# CLIP-Lの先頭77トークン枠で主語・動作が切れないよう20語前後に凝縮
 FRAMING_SPECS = {
     "wide": (
         1152, 896,
@@ -111,7 +112,7 @@ def main() -> int:
     scheduler = "simple" if use_fast else "beta"
 
     C.purge()
-    mname = spec.get("unet_name") or spec.get("ckpt_name")
+    mname = spec.get("source") or spec.get("unet_name") or spec.get("ckpt_name")
     h_tag = "+1.35xDeWax" if a.hires and not use_fast else ""
     print(f"[steps={steps}{h_tag} sampler={sampler} guidance={a.guidance}] model={mname} framing={a.framing}({width}x{height})")
 
@@ -142,14 +143,15 @@ def main() -> int:
             }
             model_src, clip_src = ["10", 0], ["10", 1]
 
-        extra_lora = spec.get("realism_lora")
-        if extra_lora and (Path("/workspace/ComfyUI/models/loras") / extra_lora).is_file():
-            st = float(spec.get("realism_lora_strength", 0.40))
-            wf["15"] = {
-                "class_type": "LoraLoaderModelOnly",
-                "inputs": {"model": model_src, "lora_name": extra_lora, "strength_model": st},
-            }
-            model_src = ["15", 0]
+        for idx_node, key_name in (("15", "realism_lora"), ("16", "nsfw_lora")):
+            lname = spec.get(key_name)
+            if lname and (LORA_DIR / lname).is_file():
+                st = float(spec.get(f"{key_name}_strength", 0.40))
+                wf[idx_node] = {
+                    "class_type": "LoraLoaderModelOnly",
+                    "inputs": {"model": model_src, "lora_name": lname, "strength_model": st},
+                }
+                model_src = [idx_node, 0]
 
         if use_fast:
             wf["11"] = {
