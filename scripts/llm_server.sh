@@ -17,7 +17,7 @@ if curl -sf --max-time 2 http://127.0.0.1:8000/v1/models >/dev/null 2>&1; then
   fi
 fi
 
-# ComfyUIの実働ポートからVRAMを解放
+# ComfyUIの実働ポート(18188/8188)からVRAMを解放
 for u in "$(cat /workspace/.comfy_url 2>/dev/null || true)" "http://127.0.0.1:18188" "http://127.0.0.1:8188"; do
   [ -n "$u" ] || continue
   curl -sf -X POST "$u/free" \
@@ -32,8 +32,8 @@ if ! command -v ollama >/dev/null 2>&1; then
   if ! command -v zstd >/dev/null 2>&1; then
     apt-get update -qq && apt-get install -y -qq zstd pciutils >/dev/null 2>&1 || true
   fi
-  curl -fsSL https://ollama.com/install.sh | sh >/dev/null 2>&1 \
-    || { echo "❌ Ollama バイナリ導入失敗" >&2; exit 1; }
+  curl -fsSL https://ollama.com/install.sh | sh >/dev/null 2>&1 || true
+  command -v ollama >/dev/null 2>&1 || { echo "❌ Ollama バイナリ導入失敗" >&2; exit 1; }
 fi
 
 # 2. デーモン起動
@@ -51,7 +51,7 @@ start_daemon() {
 
 start_daemon || { tail -n 25 "$LOG" >&2; echo "❌ LLMデーモン起動失敗" >&2; exit 1; }
 
-# 3. 初回のみ GGUF を取り込み、エイリアス登録＆重複ファイル削除
+# 3. 初回のみ GGUF を取り込みエイリアス登録
 if ! ollama list 2>/dev/null | grep -q "dystopia-llm"; then
   rm -f "$READY_FLAG"
   find_llm() {
@@ -92,8 +92,6 @@ EOF
   for alias_name in local default qwen gpt-3.5-turbo; do
     ollama cp dystopia-llm "$alias_name" >/dev/null 2>&1 || true
   done
-  # 登録成功後は15GBの二重消費を防ぐため元GGUFを削除
-  rm -f "$MODEL"
   touch "$READY_FLAG"
 fi
 
