@@ -19,6 +19,7 @@ except Exception as e:
 ACTIVE_SCRIPTS = (
     "smoke_flux.py",
     "gen_still.py",
+    "edit_route.py",
     "inpaint_still.py",
     "edit_still.py",
     "compose_still.py",
