@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 export DEBIAN_FRONTEND=noninteractive
+export LD_LIBRARY_PATH="/usr/local/cuda/lib64:/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
 export OLLAMA_HOST="127.0.0.1:8000"
 export OLLAMA_MODELS="/workspace/models/ollama"
 export OLLAMA_KEEP_ALIVE="5m"
@@ -17,7 +18,6 @@ if curl -sf --max-time 2 http://127.0.0.1:8000/v1/models >/dev/null 2>&1; then
   fi
 fi
 
-# ComfyUIの実働ポート(18188/8188)からVRAMを解放
 for u in "$(cat /workspace/.comfy_url 2>/dev/null || true)" "http://127.0.0.1:18188" "http://127.0.0.1:8188"; do
   [ -n "$u" ] || continue
   curl -sf -X POST "$u/free" \
@@ -26,7 +26,6 @@ for u in "$(cat /workspace/.comfy_url 2>/dev/null || true)" "http://127.0.0.1:18
 done
 sleep 1
 
-# 1. Ollama スタンドアロンバイナリ導入（初回のみ・コンパイル不要）
 if ! command -v ollama >/dev/null 2>&1; then
   echo "⚙️ [初回のみ] スタンドアロンLLMランタイム(Ollama)を導入中..." >&2
   if ! command -v zstd >/dev/null 2>&1; then
@@ -36,7 +35,6 @@ if ! command -v ollama >/dev/null 2>&1; then
   command -v ollama >/dev/null 2>&1 || { echo "❌ Ollama バイナリ導入失敗" >&2; exit 1; }
 fi
 
-# 2. デーモン起動
 start_daemon() {
   if ! curl -sf --max-time 2 http://127.0.0.1:8000/api/tags >/dev/null 2>&1; then
     nohup ollama serve >> "$LOG" 2>&1 &
@@ -51,7 +49,6 @@ start_daemon() {
 
 start_daemon || { tail -n 25 "$LOG" >&2; echo "❌ LLMデーモン起動失敗" >&2; exit 1; }
 
-# 3. 初回のみ GGUF を取り込みエイリアス登録
 if ! ollama list 2>/dev/null | grep -q "dystopia-llm"; then
   rm -f "$READY_FLAG"
   find_llm() {
