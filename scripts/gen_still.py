@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""土台＆直接生成エンジン（画角ロック・証明写真ワード除去・Hires対応）。"""
+"""土台＆直接生成エンジン（画角ロック・証明写真ワード除去・表情衝突回避・Hires対応）。"""
 import argparse
 import json
 import re
@@ -41,7 +41,11 @@ FRAMING_SPECS = {
 }
 
 PORTRAIT_TRAP_RE = re.compile(
-    r"\b(medium\s+shot|upper\s+body|bust\s+shot|close-up\s+portrait|portrait\s+of|headshot|50mm\s+lens|50mm|looking\s+at\s+viewer|looking\s+at\s+camera)\b,?\s*",
+    r"\b(medium\s+shot|upper\s+body|bust\s+shot|close-up\s+portrait|portrait\s+of|headshot|shot\s+on\s+50mm\s+lens|50mm\s+lens|50mm|looking\s+at\s+viewer|looking\s+at\s+camera)\b,?\s*",
+    re.I,
+)
+EXPR_HINT_RE = re.compile(
+    r"\b(deadpan|expression|parted\s+lips|eyes\s+closed|eyes\s+rolled|smirk|smug|shy|hesitant|pleasure|stoic|ahegao)\b",
     re.I,
 )
 
@@ -83,8 +87,10 @@ def clean_prompt(raw: str, framing: str) -> str:
     cleaned = PORTRAIT_TRAP_RE.sub("", raw).strip(" ,")
     prefix = FRAMING_SPECS[framing][2]
     out = f"{prefix}{cleaned}"
+    if not EXPR_HINT_RE.search(cleaned):
+        out += ", deadpan matter-of-fact expression"
     if "no blush" not in out.lower():
-        out += ", expressionless matter-of-fact face, no blush"
+        out += ", even skin tone, no blush"
     return out
 
 
