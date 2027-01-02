@@ -21,6 +21,12 @@ CUP_MAP = {
     "G": "huge breasts, G cup",
 }
 
+MALE_BUILD = {
+    "average build": "average-build",
+    "slim build": "slim",
+    "stocky build": "stocky",
+}
+
 TAG_ALIAS = {
     "パイズリ": "paizuri",
     "paizuri": "paizuri",
@@ -30,6 +36,9 @@ TAG_ALIAS = {
     "密着": "contact",
     "挿入": "contact",
     "結合": "contact",
+    "採寸": "sokutei",
+    "試着": "fitting",
+    "触診": "medical examination",
     "穴": "hole",
     "切れ込み": "hole",
     "隙間": "hole",
@@ -43,9 +52,6 @@ TAG_ALIAS = {
     "四つん這い": "on all fours",
     "壁際": "against wall",
     "背後": "from behind",
-    "試着": "fitting",
-    "採寸": "body measurement",
-    "触診": "medical examination",
 }
 
 PLACE_JA_FALLBACK = (
@@ -53,9 +59,9 @@ PLACE_JA_FALLBACK = (
     ("menstoi", "station building men's public restroom with urinals"),
     ("更衣室", "sports gym open locker room without partitions"),
     ("kaikin", "sports gym open locker room without partitions"),
-    ("採寸", "department store event fitting space"),
-    ("催事", "department store event fitting space"),
-    ("sokutei", "department store event fitting space"),
+    ("採寸", "department store open fitting event space"),
+    ("催事", "department store open fitting event space"),
+    ("sokutei", "department store open fitting event space"),
     ("ランジェリー", "bright lingerie shop interior with display racks"),
     ("銭湯", "public bathhouse changing and washing area"),
     ("温泉", "traditional hot spring inn room"),
@@ -78,12 +84,14 @@ PLACE_JA_FALLBACK = (
 )
 
 IGNORE_PLACEHOLDERS = {"", "sample_place", "sample place", "仮の場所", "custom_scene"}
-CAMERA_PRIORITY = ("hole", "contact", "paizuri", "squat", "public")
+CAMERA_PRIORITY = ("sokutei", "hole", "contact", "paizuri", "squat", "public")
+LOWER_ANCHOR = "thighs and knees visible inside the frame"
 
 PORTRAIT_TRAP_RE = re.compile(
     r"\b(medium\s+shot|upper\s+body|bust\s+shot|close-up\s+portrait|portrait\s+of|headshot|shot\s+on\s+50mm\s+lens|50mm\s+lens)\b,?\s*",
     re.I,
 )
+EXPLICIT_CONTACT_TAGS = {"挿入", "結合", "パイズリ", "paizuri", "手コキ", "handjob"}
 
 
 def load_yaml(path: Path) -> dict:
@@ -110,21 +118,18 @@ def tags_to_english(items) -> list[str]:
     for raw in items:
         key = str(raw).strip()
         mapped = TAG_ALIAS.get(key, key)
-        if mapped and mapped.isascii() and mapped not in out:
+        if mapped and mapped.isascii() and mapped != "sokutei" and mapped not in out:
             out.append(mapped)
     return out
 
 
 def place_to_english(record: dict) -> str:
-    """place_en -> 英字place -> 日本語キーワード辞書の順で場所英語名を解決する。"""
     explicit = str(record.get("place_en") or "").strip()
     if explicit and explicit.lower() not in IGNORE_PLACEHOLDERS and explicit.isascii():
         return explicit.replace("_", " ")
-
     place = str(record.get("place") or "").strip()
     if place and place.lower() not in IGNORE_PLACEHOLDERS and place.isascii():
         return place.replace("_", " ")
-
     haystack = f"{place} {record.get('id', '')} {record.get('title', '')}".lower()
     for key, eng in PLACE_JA_FALLBACK:
         if key.lower() in haystack:
@@ -132,21 +137,56 @@ def place_to_english(record: dict) -> str:
     return ""
 
 
-def pick_camera_rule(raw_tags: list, camera_rules: dict) -> str:
+def pick_camera_rule(raw_tags: list, rid: str, camera_rules: dict) -> str:
     mapped = {TAG_ALIAS.get(str(t).strip(), str(t).strip()) for t in raw_tags if str(t).strip()}
+    if "sokutei" in rid.lower():
+        mapped.add("sokutei")
     for key in CAMERA_PRIORITY:
         if key in mapped and key in camera_rules:
             return str(camera_rules[key]).strip()
-    for key, rule in camera_rules.items():
-        if key in mapped:
-            return str(rule).strip()
     return ""
+
+
+def male_line(record: dict, cast_conf: dict, raw_tags: list) -> str:
+    cast = record.get("cast") or {}
+    try:
+        need = int(cast.get("male") or 0)
+    except (TypeError, ValueError):
+        need = 0
+    if need < 1:
+        return ""
+    conf = cast_conf.get("male", {})
+    rng = random.Random(f"{record.get('id', 'x')}_male")
+    builds = conf.get("build") or []
+    if builds:
+        vals = [str(e["value"]) for e in builds]
+        weights = [int(e.get("weight", 1)) for e in builds]
+        build = rng.choices(vals, weights=weights, k=1)[0]
+    else:
+        build = "average build"
+    age = rng.randint(int(conf.get("age_min", 22)), int(conf.get("age_max", 52)))
+    b_adj = MALE_BUILD.get(build, "average-build")
+
+    wardrobe = record.get("wardrobe") or {}
+    male_clothes = ascii_only(wardrobe.get("male") or [])
+    has_explicit = any(str(t).strip() in EXPLICIT_CONTACT_TAGS for t in raw_tags)
+
+    if male_clothes:
+        dress_part = f"wearing {flatten(male_clothes)}"
+    elif has_explicit:
+        dress_part = "standing right next to her in physical contact"
+    else:
+        dress_part = "clothed male staff standing close beside her"
+
+    if need == 1:
+        return f"accompanied by one {age}-year-old {b_adj} japanese man ({dress_part})"
+    return f"surrounded by {need} japanese men ({b_adj}, {dress_part})"
 
 
 def auto_roll_cast(rid: str, cast_conf: dict) -> str:
     female = cast_conf.get("female", {})
     if not female:
-        return "japanese woman, 25 years old, large breasts, black hair, deadpan expression, even skin tone, no blush"
+        return "25-year-old japanese woman, large breasts, black hair, deadpan expression, even skin tone, no blush"
     rng = random.Random(rid)
 
     def pick(entries, default_val):
@@ -163,7 +203,7 @@ def auto_roll_cast(rid: str, cast_conf: dict) -> str:
     hair = pick(female.get("hair"), "black hair")
     expr = pick(female.get("expression"), "deadpan, flat expression")
     skin = str(female.get("skin", "even skin tone, no blush")).strip()
-    return f"{nat} woman, {age} years old, {cup_tag}, {hair}, {expr}, {skin}"
+    return f"{age}-year-old {nat} woman, {cup_tag}, {hair}, {expr}, {skin}"
 
 
 def dedupe_csv(text: str) -> str:
@@ -184,14 +224,15 @@ def compose(record: dict, style: dict, camera_rules: dict, cast_conf: dict):
     parts: list[str] = []
     rid = str(record.get("id", "default"))
     raw_tags = record.get("tags") or []
-
-    camera = pick_camera_rule(raw_tags, camera_rules)
-    if camera:
-        parts.append(camera)
+    framing = str(record.get("framing") or "wide").lower()
 
     place_en = place_to_english(record)
     if place_en:
-        parts.append(place_en)
+        parts.append(f"Inside {place_en}")
+
+    camera = pick_camera_rule(raw_tags, rid, camera_rules)
+    if camera:
+        parts.append(camera)
 
     cast = record.get("cast") or {}
     note = str(cast.get("cast_note") or "").strip()
@@ -199,10 +240,14 @@ def compose(record: dict, style: dict, camera_rules: dict, cast_conf: dict):
         note = auto_roll_cast(rid, cast_conf)
     parts.append(note)
 
+    male = male_line(record, cast_conf, raw_tags)
+    if male:
+        parts.append(male)
+
     wardrobe = record.get("wardrobe") or {}
     female_clothes = ascii_only(wardrobe.get("female") or [])
     if female_clothes:
-        parts.append("still wearing " + flatten(female_clothes))
+        parts.append("she is wearing " + flatten(female_clothes))
 
     props = ascii_only(record.get("key_props") or [])
     if props:
@@ -212,6 +257,9 @@ def compose(record: dict, style: dict, camera_rules: dict, cast_conf: dict):
     seed_text = PORTRAIT_TRAP_RE.sub("", seed_text).strip(" ,")
     if seed_text:
         parts.append(seed_text)
+
+    if framing in ("wide", "tall"):
+        parts.append(LOWER_ANCHOR)
 
     eng_tags = tags_to_english(raw_tags)
     if eng_tags:
@@ -225,10 +273,8 @@ def compose(record: dict, style: dict, camera_rules: dict, cast_conf: dict):
         parts.append(suffix)
 
     positive = dedupe_csv(", ".join(p for p in parts if p))
-
     negative_items = list(style.get("default_ng") or []) + list(record.get("ng") or [])
     negative = dedupe_csv(flatten(negative_items))
-
     return positive, negative, camera
 
 
@@ -249,16 +295,16 @@ def main() -> int:
     preset_dir.mkdir(parents=True, exist_ok=True)
     index_rows: list[str] = []
     built = 0
-    no_place = 0
+    warn = 0
 
     for path in files:
         record = yaml.safe_load(path.read_text(encoding="utf-8"))
         if not isinstance(record, dict):
-            print(f"  飛ばす（マップでない）: {path}")
+            print(f"  飛ばす: {path}")
             continue
         if not place_to_english(record):
-            print(f"  ⚠ 場所の英語表記なし（place_en を足すと入ります）: {path.name}")
-            no_place += 1
+            print(f"  ⚠ 場所の英語解決不可（place_en 推奨）: {path.name}")
+            warn += 1
         rid = str(record.get("id", path.stem))
         engine = str(record.get("engine", "E2"))
         positive, negative, camera = compose(record, style, camera_rules, cast_conf)
@@ -272,6 +318,7 @@ def main() -> int:
             f"- id: `{rid}`",
             f"- engine: {engine}",
             f"- place: {record.get('place', '')}",
+            f"- framing: {record.get('framing', 'wide')}",
             f"- tags: {flatten(record.get('tags', []))}",
             "",
             "## POSITIVE",
@@ -288,7 +335,7 @@ def main() -> int:
             "",
         ]
         if camera:
-            body += ["## 画角", "", camera, ""]
+            body += ["## 角度", "", camera, ""]
 
         edits = record.get("edits")
         motion_prompt = str(record.get("motion_prompt") or "").strip()
@@ -306,7 +353,7 @@ def main() -> int:
 
         beats = record.get("beats", [])
         if beats:
-            body += ["## ビート（動画化するときの順序）", ""]
+            body += ["## ビート", ""]
             for i, beat in enumerate(beats, start=1):
                 body.append(f"{i}. {beat}")
             body.append("")
@@ -318,12 +365,10 @@ def main() -> int:
             body.append("")
         notes = record.get("notes", "")
         if notes:
-            body += ["## メモ", "", notes, ""]
+            body += ["## メモ", "", str(notes), ""]
 
         out_path.write_text("\n".join(body), encoding="utf-8")
-        index_rows.append(
-            f"| {rid} | {record.get('title', '')} | {engine} | {record.get('place', '')} |"
-        )
+        index_rows.append(f"| {rid} | {record.get('title', '')} | {engine} | {record.get('place', '')} |")
         built += 1
 
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -332,14 +377,14 @@ def main() -> int:
         "",
         f"生成日時: {stamp}",
         f"件数: {built}",
-        f"場所英語なし: {no_place}",
+        f"場所英語なし: {warn}",
         "",
         "| id | title | engine | place |",
         "|---|---|---|---|",
     ] + index_rows + [""]
     (DIST / "INDEX.md").write_text("\n".join(index), encoding="utf-8")
     (DIST / ".gitkeep").write_text("", encoding="utf-8")
-    print(f"完了: {built} 件 → {DIST.relative_to(ROOT)}（場所英語なし {no_place}）")
+    print(f"完了: {built} 件 → {DIST.relative_to(ROOT)}（場所英語なし {warn}）")
     return 0
 
 
