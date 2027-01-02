@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""config/nsfw_model.txt (または環境変数 NSFW_VERSION_ID / NSFW_HF_URL) の固定指定から本命NSFW実写Fluxモデルを配備する。
-曖昧な名前検索は一切行わず、未設定時は公開 flux1-dev-fp8 にフォールバックする。
+"""config/nsfw_model.txt の固定IDから本命NSFW実写Fluxモデル(.safetensors)と補助LoRAを配備する。
+- civitai.red / civitai.com の両ドメインで自動フェイルオーバー
+- バージョン内のファイル一覧から GGUF / NF4 / INT8 を除外し .safetensors のみを厳密選択
+- 万一 version_id に Model ID が入力された場合も該当モデルの対応 .safetensors バージョンを自動解決
 """
 import json
 import os
@@ -24,9 +26,13 @@ META_FILE = COMFY_MODELS / ".active_flux.json"
 
 TARGET_CKPT = CKPT_DIR / "fluxed_up_13.1_fp8.safetensors"
 TARGET_UNET = UNET_DIR / "flux_nsfw_unet_fp8.safetensors"
-TARGET_LORA = LORA_DIR / "custom_realism_flux.safetensors"
+TARGET_REALISM_LORA = LORA_DIR / "custom_realism_flux.safetensors"
+TARGET_NSFW_LORA = LORA_DIR / "custom_nsfw_flux.safetensors"
 FALLBACK_CKPT = CKPT_DIR / "flux1-dev-fp8.safetensors"
 FALLBACK_URL = "https://huggingface.co/Comfy-Org/flux1-dev/resolve/main/flux1-dev-fp8.safetensors"
+
+CIVITAI_HOSTS = ("https://civitai.red", "https://civitai.com")
+BAD_QUANT_TOKENS = ("gguf", "nf4", "int8", "svdquant", "4bit", ".zip")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -39,7 +45,9 @@ def read_conf() -> dict[str, str]:
         "version_id": os.environ.get("NSFW_VERSION_ID", "").strip(),
         "hf_url": os.environ.get("NSFW_HF_URL", "").strip(),
         "realism_lora_version_id": os.environ.get("REALISM_LORA_VERSION_ID", "").strip(),
-        "realism_lora_strength": "0.40",
+        "realism_lora_strength": "0.38",
+        "nsfw_lora_version_id": os.environ.get("NSFW_LORA_VERSION_ID", "").strip(),
+        "nsfw_lora_strength": "0.50",
     }
     if CONF_FILE.is_file():
         for line in CONF_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -48,9 +56,9 @@ def read_conf() -> dict[str, str]:
                 continue
             k, v = line.split("=", 1)
             k, v = k.strip(), v.strip()
-            if v and not out.get(k):
+            if k in ("realism_lora_strength", "nsfw_lora_strength") and v:
                 out[k] = v
-            elif k == "realism_lora_strength" and v:
+            elif v and not out.get(k):
                 out[k] = v
     return out
 
@@ -96,28 +104,121 @@ def aria2_download(url: str, dest: Path, headers: list[str] | None = None) -> bo
     return subprocess.run(cmd, check=False).returncode == 0
 
 
-def resolve_civitai_presigned(version_id: str, token: str) -> str | None:
-    vid = "".join(ch for ch in version_id if ch.isdigit())
-    if not vid:
+def _api_json(path: str, token: str) -> dict | None:
+    headers = {"User-Agent": "Mozilla/5.0"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    for host in CIVITAI_HOSTS:
+        try:
+            req = urllib.request.Request(f"{host}{path}", headers=headers)
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.loads(r.read())
+        except Exception:
+            continue
+    return None
+
+
+def _pick_safetensor_file(files: list[dict], is_lora: bool = False) -> tuple[str, str] | None:
+    """(downloadUrl, fileName) を返す。GGUF / NF4 / INT8 は除外する。"""
+    good: list[tuple[int, str, str]] = []
+    for f in files:
+        fname = str(f.get("name") or "")
+        low = fname.lower()
+        if not low.endswith(".safetensors"):
+            continue
+        if any(bad in low for bad in BAD_QUANT_TOKENS):
+            continue
+        dl = str(f.get("downloadUrl") or "")
+        if not dl:
+            continue
+        size_kb = float(f.get("sizeKB") or 0)
+        if not is_lora and size_kb < 5_000_000:
+            continue
+        # FP8 表記または Primary 指定を優先しつつ FP16/BF16 も許可
+        score = 10
+        if "fp8" in low:
+            score += 5
+        if f.get("primary"):
+            score += 3
+        good.append((score, dl, fname))
+    if not good:
         return None
-    base_url = f"https://civitai.com/api/download/models/{vid}"
-    url = f"{base_url}?token={urllib.parse.quote(token)}" if token else base_url
+    good.sort(key=lambda x: x[0], reverse=True)
+    return good[0][1], good[0][2]
+
+
+def _resolve_redirect(raw_dl_url: str, token: str) -> str | None:
+    parsed = urllib.parse.urlparse(raw_dl_url)
+    path_q = parsed.path + (f"?{parsed.query}" if parsed.query else "")
     opener = urllib.request.build_opener(_NoRedirect)
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    try:
-        resp = opener.open(req, timeout=25)
-        ctype = resp.headers.get("Content-Type", "")
-        if "text/html" in ctype or "application/json" in ctype:
-            return None
-        return url
-    except urllib.error.HTTPError as e:
-        if e.code in (301, 302, 303, 307, 308):
-            return e.headers.get("Location")
-        print(f"  ⚠ Civitai HTTP {e.code} (version_id={vid})。CIVITAI_API_TOKEN と Version ID を確認してください")
+
+    for host in CIVITAI_HOSTS:
+        candidate = f"{host}{path_q}"
+        if token and "token=" not in candidate:
+            sep = "&" if "?" in candidate else "?"
+            candidate = f"{candidate}{sep}token={urllib.parse.quote(token)}"
+        req = urllib.request.Request(candidate, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            resp = opener.open(req, timeout=25)
+            ctype = resp.headers.get("Content-Type", "")
+            if "text/html" in ctype or "application/json" in ctype:
+                continue
+            return candidate
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308):
+                loc = e.headers.get("Location")
+                if loc:
+                    return loc
+            continue
+        except Exception:
+            continue
+    return None
+
+
+def resolve_civitai_asset(raw_id: str, token: str, is_lora: bool = False) -> tuple[str, str] | None:
+    """(署名付き実ダウンロードURL, 識別ラベル) を返す。"""
+    num_id = "".join(ch for ch in raw_id if ch.isdigit())
+    if not num_id:
         return None
-    except Exception as e:
-        print(f"  ⚠ Civitai接続エラー: {e}")
-        return None
+
+    # 1. 正規の modelVersionId として照会
+    v_data = _api_json(f"/api/v1/model-versions/{num_id}", token)
+    if v_data and v_data.get("files"):
+        picked = _pick_safetensor_file(v_data["files"], is_lora=is_lora)
+        if picked:
+            presigned = _resolve_redirect(picked[0], token)
+            if presigned:
+                return presigned, f"{picked[1]} (v_id={num_id})"
+        print(f"  ⚠ Version ID {num_id} 内に互換 .safetensors が見つかりません（GGUF/INT8のみの可能性があります）")
+
+    # 2. うっかり Model ID が指定されていた場合の自動解決
+    m_data = _api_json(f"/api/v1/models/{num_id}", token)
+    if m_data and m_data.get("modelVersions"):
+        versions = m_data["modelVersions"]
+        # SFW専用表記でないバージョンを優先走査
+        ordered = sorted(
+            versions,
+            key=lambda v: (1 if "sfw" in str(v.get("name", "")).lower() else 0),
+        )
+        for ver in ordered:
+            bmodel = str(ver.get("baseModel") or "")
+            if "Flux" not in bmodel and "flux" not in str(m_data.get("name", "")).lower():
+                continue
+            picked = _pick_safetensor_file(ver.get("files") or [], is_lora=is_lora)
+            if picked:
+                presigned = _resolve_redirect(picked[0], token)
+                if presigned:
+                    vid_resolved = ver.get("id")
+                    print(f"  💡 Model ID {num_id} から互換バージョン version_id={vid_resolved} ({picked[1]}) を自動選択しました")
+                    return presigned, f"{picked[1]} (v_id={vid_resolved})"
+
+    # 3. APIメタデータ非公開時の直接ダウンロードエンドポイント試行
+    direct = _resolve_redirect(f"https://civitai.red/api/download/models/{num_id}?type=Model&format=SafeTensor", token)
+    if direct:
+        return direct, f"civitai_v{num_id}"
+
+    print(f"  ⚠ Civitai ID={num_id} の解決失敗（CIVITAI_API_TOKEN とアカウントのNSFW閲覧設定を確認してください）")
+    return None
 
 
 def ensure_split_components(hf_token: str) -> tuple[str, str, str] | None:
@@ -152,21 +253,20 @@ def ensure_split_components(hf_token: str) -> tuple[str, str, str] | None:
     return clip_dest.name, t5_dest.name, vae_dest.name
 
 
-def maybe_fetch_realism_lora(conf: dict[str, str], civ_token: str) -> dict:
-    l_vid = conf.get("realism_lora_version_id", "").strip()
-    if not l_vid:
+def fetch_optional_lora(raw_id: str, strength_str: str, target_path: Path, meta_key: str, civ_token: str) -> dict:
+    if not raw_id:
         return {}
     try:
-        strength = float(conf.get("realism_lora_strength", "0.40"))
+        strength = float(strength_str)
     except ValueError:
         strength = 0.40
-    if inspect_safetensors(TARGET_LORA, min_bytes=5_000_000) is not None:
-        return {"realism_lora": TARGET_LORA.name, "realism_lora_strength": strength}
-    presigned = resolve_civitai_presigned(l_vid, civ_token)
-    if presigned and aria2_download(presigned, TARGET_LORA) and inspect_safetensors(TARGET_LORA, min_bytes=5_000_000):
-        print(f"  ✅ 追加リアリズムLoRA配備完了 (version_id={l_vid})")
-        return {"realism_lora": TARGET_LORA.name, "realism_lora_strength": strength}
-    TARGET_LORA.unlink(missing_ok=True)
+    if inspect_safetensors(target_path, min_bytes=4_000_000) is not None:
+        return {meta_key: target_path.name, f"{meta_key}_strength": strength}
+    resolved = resolve_civitai_asset(raw_id, civ_token, is_lora=True)
+    if resolved and aria2_download(resolved[0], target_path) and inspect_safetensors(target_path, min_bytes=4_000_000):
+        print(f"  ✅ 追加LoRA配備完了: {resolved[1]} -> {target_path.name}")
+        return {meta_key: target_path.name, f"{meta_key}_strength": strength}
+    target_path.unlink(missing_ok=True)
     return {}
 
 
@@ -182,7 +282,16 @@ def main() -> int:
     civ_token = os.environ.get("CIVITAI_API_TOKEN", "").strip()
     hf_token = os.environ.get("HF_TOKEN", "").strip()
     conf = read_conf()
-    lora_meta = maybe_fetch_realism_lora(conf, civ_token)
+
+    lora_meta: dict = {}
+    lora_meta.update(fetch_optional_lora(
+        conf.get("realism_lora_version_id", ""), conf.get("realism_lora_strength", "0.38"),
+        TARGET_REALISM_LORA, "realism_lora", civ_token,
+    ))
+    lora_meta.update(fetch_optional_lora(
+        conf.get("nsfw_lora_version_id", ""), conf.get("nsfw_lora_strength", "0.50"),
+        TARGET_NSFW_LORA, "nsfw_lora", civ_token,
+    ))
 
     vid = conf.get("version_id", "")
     hf_url = conf.get("hf_url", "")
@@ -207,11 +316,12 @@ def main() -> int:
         dl_headers: list[str] = []
         label = ""
         if vid:
-            print(f"⬇ Civitai固定Version ID ({vid}) から本命NSFW実写モデルを取得中...")
-            dl_url = resolve_civitai_presigned(vid, civ_token)
-            label = f"civitai_v{vid}"
+            print(f"⬇ Civitai指定ID ({vid}) から本命NSFW実写モデル(.safetensors)を解決中...")
+            resolved = resolve_civitai_asset(vid, civ_token, is_lora=False)
+            if resolved:
+                dl_url, label = resolved
         elif hf_url:
-            print(f"⬇ 固定HF URL から本命NSFW実写モデルを取得中...")
+            print("⬇ 固定HF URL から本命NSFW実写モデルを取得中...")
             dl_url = hf_url
             if hf_token:
                 dl_headers = [f"Authorization: Bearer {hf_token}"]
@@ -223,10 +333,10 @@ def main() -> int:
             if kind == "checkpoint":
                 shutil.move(str(tmp_dest), str(TARGET_CKPT))
                 save_meta({"mode": "checkpoint", "ckpt_name": TARGET_CKPT.name, "is_nsfw_finetune": True, "source": label, **lora_meta})
-                print(f"✅ 本命NSFW Checkpoint配備完了 ({label})")
+                print(f"✅ 本命NSFW Checkpoint配備完了: {label}")
                 return 0
             if kind == "unet":
-                print("  📦 UNET単体形式を検出。対応するCLIP/T5/VAEを自動補完中...")
+                print(f"  📦 UNET単体形式を検出 ({label})。対応するCLIP/T5/VAEを自動補完中...")
                 parts = ensure_split_components(hf_token)
                 if parts:
                     shutil.move(str(tmp_dest), str(TARGET_UNET))
@@ -235,12 +345,12 @@ def main() -> int:
                         "clip_l": parts[0], "t5": parts[1], "vae": parts[2],
                         "is_nsfw_finetune": True, "source": label, **lora_meta,
                     })
-                    print(f"✅ 本命NSFW UNET＋分割エンコーダ配備完了 ({label})")
+                    print(f"✅ 本命NSFW UNET＋分割エンコーダ配備完了: {label}")
                     return 0
         tmp_dest.unlink(missing_ok=True)
-        print("⚠ 指定された固定モデルの取得に失敗したため、flux1-dev-fp8 にフォールバックします")
+        print("⚠ 指定された本命モデルの取得に失敗したため、flux1-dev-fp8 にフォールバックします")
     else:
-        print("💡 config/nsfw_model.txt が未設定のため素の flux1-dev-fp8 を配備します（本命モデル化は version_id= を記入）")
+        print("💡 config/nsfw_model.txt が空欄のため素の flux1-dev-fp8 を配備します（本命化は version_id= を記入）")
 
     if inspect_safetensors(FALLBACK_CKPT) != "checkpoint":
         hf_hdr = [f"Authorization: Bearer {hf_token}"] if hf_token else []
