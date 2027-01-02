@@ -15,7 +15,8 @@ PY = sys.executable
 RAW = ROOT / "out" / "raw"
 BY_PLACE = ROOT / "out" / "by_place"
 
-NAME_RE = re.compile(r"([0-9]{4}\.(?:png|jpg|jpeg|webp|mp4))")
+NAME_RE = re.compile(r"\b([0-9]{4,}\.(?:png|jpg|jpeg|webp|mp4|webm))\b")
+GEN_LINE_RE = re.compile(r"生成:\s*\[([^\]]*)\]")
 TRAP_RE = re.compile(r"\b(medium\s+shot|upper\s+body|portrait|looking\s+at\s+(?:viewer|camera)|blush)\b,?\s*", re.I)
 LEAD_FRAMING_RE = re.compile(
     r"^(?:cowboy\s+shot|upper\s+body|close-up|pov|from\s+below|from\s+above|over\s+the\s+shoulder|mirror\s+reflection)\s*,?\s*",
@@ -46,10 +47,18 @@ def run_step(cmd: list[str], capture_only: bool = False) -> str:
     return res.stdout.strip()
 
 
-def pick_file(stdout: str) -> str:
-    hits = NAME_RE.findall(stdout)
+def pick_file(stdout: str, exts: tuple[str, ...] = ("png", "jpg", "jpeg", "webp")) -> str:
+    """`生成: [...]` 行を最優先で読み、期待する拡張子で絞る。"""
+    suffixes = tuple(f".{e.lstrip('.')}" for e in exts)
+    for line in reversed(stdout.splitlines()):
+        m = GEN_LINE_RE.search(line)
+        if m:
+            for token in reversed(re.findall(r"[0-9]{4,}\.[a-z0-9]+", m.group(1))):
+                if token.lower().endswith(suffixes):
+                    return token
+    hits = [h for h in NAME_RE.findall(stdout) if h.lower().endswith(suffixes)]
     if not hits:
-        raise SystemExit(f"❌ 出力ファイル名が取得できませんでした: {stdout[-200:]}")
+        raise SystemExit(f"❌ 出力ファイル名が取得できませんでした（{suffixes}）: {stdout[-200:]}")
     return hits[-1]
 
 
@@ -76,7 +85,10 @@ def infer_framing(place: str, instruction_raw: str) -> str:
 def infer_mask_preset(ins_en: str) -> str:
     low = ins_en.lower()
     has_chest = bool(re.search(r"\b(nipple|nipples|breast|breasts|paizuri|bra|cleavage|chest|topless)\b", low))
-    has_groin = bool(re.search(r"\b(panties|panty|skirt|vagina|pussy|penis|cock|inserted|penetration|groin|crotch|handjob|cum|creampie)\b", low))
+    has_groin = bool(re.search(
+        r"\b(panties|panty|skirt|vagina|pussy|penis|cock|inserted|penetration|groin|crotch|handjob|cum|creampie)\b",
+        low,
+    ))
     if has_chest and has_groin:
         return "both"
     if has_chest:
@@ -107,6 +119,7 @@ def main() -> int:
     ap.add_argument("--expression", default="")
     ap.add_argument("--preset", default="auto", choices=["auto", "chest", "groin", "both", "lower"])
     ap.add_argument("--framing", default="auto", choices=["auto", "wide", "two", "tall", "close"])
+    ap.add_argument("--video-size", type=int, default=480, choices=[480, 576, 720])
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--hires", action="store_true")
     ap.add_argument("--no-video", action="store_true")
@@ -115,7 +128,6 @@ def main() -> int:
     skip_video = a.no_video or os.environ.get("GEN_NO_VIDEO") == "1"
     framing = infer_framing(a.place, a.instruction) if a.framing == "auto" else a.framing
 
-    # 1. 土台プロンプト構築（マスク外で保護される顔の表情はここで注入）
     concept_en = translate(f"{a.place.replace('_', ' ')}, {a.concept}", "t2i")
     concept_en = TRAP_RE.sub("", concept_en).strip(" ,")
     if a.expression:
@@ -128,9 +140,8 @@ def main() -> int:
         gen_cmd.append("--fast")
     if a.hires:
         gen_cmd.append("--hires")
-    base_name = pick_file(run_step(gen_cmd))
+    base_name = pick_file(run_step(gen_cmd), ("png", "jpg", "jpeg", "webp"))
 
-    # 2. 局所マスク再描画（先頭の構図語を剥がして部位描写のみを渡す）
     clean_ins = a.instruction.strip()
     while LEAD_FRAMING_RE.match(clean_ins):
         clean_ins = LEAD_FRAMING_RE.sub("", clean_ins).strip()
@@ -142,10 +153,9 @@ def main() -> int:
         PY, str(ROOT / "scripts" / "inpaint_still.py"),
         str(RAW / base_name), ins_en, "--preset", preset, "--denoise", "0.92",
     ])
-    still_name = pick_file(inp_out)
+    still_name = pick_file(inp_out, ("png", "jpg", "jpeg", "webp"))
     final_path = RAW / still_name
 
-    # 3. 微動動画化（任意）
     if not skip_video and a.motion.strip():
         motion_en = translate(a.motion, "motion")
         print(f"[3/3] 微動動画化: {still_name}")
@@ -154,9 +164,9 @@ def main() -> int:
         if a.fast:
             vid_cmd.extend(["--fast", "--frames", "81", "--size", "480"])
         else:
-            vid_cmd.extend(["--frames", "121", "--size", "480"])
-        vid_name = pick_file(run_step(vid_cmd))
-        final_path = RAW / vid_name
+            vid_cmd.extend(["--frames", "121", "--size", str(a.video_size)])
+        vid_out = run_step(vid_cmd)
+        final_path = RAW / pick_file(vid_out, ("mp4", "webm"))
 
     placed = stash_by_place(final_path, a.place)
     print(f"🏷️ [Place Stash] {final_path.name} -> out/by_place/{placed.name} 保存完了")
