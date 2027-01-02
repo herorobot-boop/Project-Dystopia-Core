@@ -1,4 +1,5 @@
-"""生成スクリプト共通。内部ポート(18188/8188)自動判別・VRAM解放・LLM自動停止・out/rawへの退避。"""
+"""生成スクリプト共通。内部ポート(18188/8188)自動判別・本命Flux仕様読込・VRAM解放・out/raw連番管理。"""
+import io
 import json
 import os
 import shutil
@@ -8,12 +9,14 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 import requests
+from PIL import Image
 
 LLM = "http://127.0.0.1:8000"
 ROOT = Path("/workspace/Project-Dystopia-Core")
 RAW = ROOT / "out" / "raw"
 COMFY_OUT = Path("/workspace/ComfyUI/output")
 URL_FILE = Path("/workspace/.comfy_url")
+META_FILE = Path("/workspace/ComfyUI/models/.active_flux.json")
 
 
 def comfy_base() -> str:
@@ -41,6 +44,34 @@ def comfy_base() -> str:
 
 
 BASE = comfy_base()
+
+
+def load_flux_spec() -> dict:
+    if META_FILE.is_file():
+        try:
+            spec = json.loads(META_FILE.read_text(encoding="utf-8"))
+            if spec.get("mode") == "unet":
+                if (Path("/workspace/ComfyUI/models/diffusion_models") / spec.get("unet_name", "")).is_file():
+                    return spec
+            elif (Path("/workspace/ComfyUI/models/checkpoints") / spec.get("ckpt_name", "")).is_file():
+                return spec
+        except Exception:
+            pass
+    ckpt_dir = Path("/workspace/ComfyUI/models/checkpoints")
+    for n in ("fluxed_up_13.1_fp8.safetensors", "fluxed_up_5.1_fp8.safetensors", "flux1-dev-fp8.safetensors"):
+        if (ckpt_dir / n).is_file():
+            return {"mode": "checkpoint", "ckpt_name": n, "is_nsfw_finetune": "fluxed_up" in n}
+    return {"mode": "checkpoint", "ckpt_name": "flux1-dev-fp8.safetensors", "is_nsfw_finetune": False}
+
+
+def available_nodes() -> set[str]:
+    try:
+        r = requests.get(f"{comfy_base()}/object_info", timeout=15)
+        if r.status_code == 200:
+            return set(r.json().keys())
+    except Exception:
+        pass
+    return set()
 
 
 def ensure_dirs() -> None:
@@ -101,7 +132,6 @@ def upload(path: Path) -> str:
 
 
 def run(wf: dict, timeout_s: int = 1800, poll: int = 2):
-    """(outputs, error) を返す。"""
     base = comfy_base()
     r = requests.post(f"{base}/prompt", json={"prompt": wf}, timeout=30)
     if r.status_code != 200:
@@ -122,11 +152,54 @@ def run(wf: dict, timeout_s: int = 1800, poll: int = 2):
 
 
 def _next_index() -> int:
+    ensure_dirs()
     f = RAW / ".seq"
     n = int(f.read_text().strip() or 0) if f.exists() else 0
     n += 1
     f.write_text(str(n))
     return n
+
+
+def collect(outputs: dict, key: str = "images") -> list[str]:
+    names = []
+    for node in outputs.values():
+        for name in node.get(key, []):
+            names.append(name.get("filename") if isinstance(name, dict) else name)
+    return [n for n in names if n]
+
+
+def fetch_pil(outputs: dict) -> Image.Image | None:
+    """out/raw を汚さずに ComfyUI 出力から PIL Image を読み込み、一時出力ファイルを掃除する。"""
+    names = collect(outputs, "images")
+    if not names:
+        return None
+    name = names[0]
+    out_dirs = [COMFY_OUT, Path("/workspace/runpod-slim/ComfyUI/output")]
+    for d in out_dirs:
+        cand = d / name
+        if cand.is_file():
+            with Image.open(cand) as im:
+                img = im.convert("RGB")
+            cand.unlink(missing_ok=True)
+            return img
+    base = comfy_base()
+    try:
+        q = urlencode({"filename": name, "type": "output"})
+        r = requests.get(f"{base}/view?{q}", timeout=60)
+        if r.status_code == 200 and len(r.content) > 256:
+            return Image.open(io.BytesIO(r.content)).convert("RGB")
+    except Exception:
+        pass
+    return None
+
+
+def save_pil_to_raw(img: Image.Image, ext: str = ".png") -> str:
+    """正規の4桁連番(0001.png等)で out/raw に保存してファイル名を返す。"""
+    ensure_dirs()
+    suffix = ext if ext.startswith(".") else f".{ext}"
+    dst = RAW / f"{_next_index():04d}{suffix}"
+    img.save(dst)
+    return dst.name
 
 
 def stash(names: list[str]) -> list[str]:
@@ -156,11 +229,3 @@ def stash(names: list[str]) -> list[str]:
         except Exception:
             pass
     return moved
-
-
-def collect(outputs: dict, key: str = "images") -> list[str]:
-    names = []
-    for node in outputs.values():
-        for name in node.get(key, []):
-            names.append(name.get("filename") if isinstance(name, dict) else name)
-    return [n for n in names if n]
