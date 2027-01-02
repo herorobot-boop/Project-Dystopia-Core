@@ -1,12 +1,26 @@
-# 本命NSFW実写Fluxモデル固定設定（HFミラー優先・Civitai課金ゲート回避）
-version_id=
-hf_url=https://huggingface.co/EllaPriest45/Flux1D_Checkpoints/resolve/main/Fluxed%20Up%20v9.0%20FP8%20-%20FluxD.safetensors
+# 本命NSFW実写Flux（HFミラー直・/resolve/使用・Flux1Dの「1」を落とさないこと）
+hf_url=https://huggingface.co/EllaPriest45/Flux1D_Checkpoints/resolve/main/Fluxed%20Up%20v9.0%20FP8%20-%20Flux1D.safetensors
+hf_url_fallback=https://huggingface.co/HurdyThirty/FluxedUp/resolve/main/fluxedUpFluxNSFW_40DevFp8.safetensors
 
-# スナップ質感・脱AIボケ用LoRA（v6: modelVersionId=993999, fileId=899846）
+# 比較用メモ（肌理重視で試す場合、上のhf_urlを下記へ差し替え可能）
+# https://huggingface.co/EllaPriest45/Flux1D_Checkpoints/resolve/main/UltraReal%20Fine-Tune%20Abliterated%20FP8%20-%20Flux1D.safetensors
+
+# HFミラーが両方落ちたときのみ使う予備Civitai ID
+version_id=
+
+# 質感LoRA（Amateur Photography v6: modelVersionId=993999, fileId=899846）
 realism_lora_version_id=993999
 realism_lora_file_id=899846
-realism_lora_strength=0.38
+realism_lora_strength=0.30
 
-# 任意: 行為・結合部補強用の追加NSFW LoRA
+# 任意: Flux用 追加NSFW LoRA
 nsfw_lora_version_id=
+nsfw_lora_file_id=
 nsfw_lora_strength=0.50
+
+# 第2エンジン: Qwen-Image 20B FP8（複数人・空間配置・日本語看板重視用 / --base qwen でオンデマンド取得）
+qwen_unet=qwen_image_fp8_e4m3fn.safetensors
+qwen_hf_url=https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/diffusion_models/qwen_image_fp8_e4m3fn.safetensors
+qwen_lora=
+qwen_lora_hf_url=
+qwen_lora_strength=0.65
