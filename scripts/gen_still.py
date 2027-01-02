@@ -1,42 +1,41 @@
 #!/usr/bin/env python3
-"""土台＆直接生成エンジン（画角ロック・証明写真ワード除去・表情衝突回避・Hires対応）。"""
+"""土台＆一体直接生成エンジン。
+- 1段目: dpmpp_2m + beta / FluxGuidance 3.1 で複数人の骨格・指・小道具を安定化
+- 2段目(--hires): 1.35倍拡大 + FluxGuidance 1.90 / denoise 0.32 でFlux特有のワックス肌を剥がす
+"""
 import argparse
-import json
 import re
 import sys
 import time
 from pathlib import Path
-import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _common as C
 
-META_FILE = Path("/workspace/ComfyUI/models/.active_flux.json")
 HYPER_LORA = Path("/workspace/ComfyUI/models/loras/Hyper-FLUX.1-dev-8steps-lora.safetensors")
 UNLOCK_LORA = Path("/workspace/ComfyUI/models/loras/aidmaNSFWunlock-FLUX-V0.2.safetensors")
 
+# CLIP-Lの先頭77トークン枠で主語・動作が切れないよう20語前後に凝縮
 FRAMING_SPECS = {
     "wide": (
         1152, 896,
-        "candid 28mm wide-angle photograph taken from 3 meters away, full-body to knee-up framing "
-        "showing multiple people and surrounding room fixtures, deep depth of field f/8 with sharp "
-        "wall signs and background interior, unposed documentary third-person angle, subjects not looking at camera, ",
+        "28mm wide-angle candid photo from 3m away, knee-up framing with thighs and knees visible, "
+        "sharp f/8 deep focus on room interior and wall signs, unposed, not looking at camera. ",
     ),
     "two": (
         896, 1152,
-        "candid 35mm photograph from 2.2 meters away, three-quarter thigh-up framing of two people "
-        "in close physical proximity, sharp focus on body contact, hands and clothing tension, "
-        "harsh realistic indoor fluorescent lighting, subjects ignoring camera, ",
+        "35mm candid photo from 2.2m away, thigh-up two-person framing showing hips, hands and body contact, "
+        "sharp f/8 indoor fluorescent lighting, subjects ignoring camera. ",
     ),
     "tall": (
         896, 1152,
-        "candid 28mm full-length vertical photograph from 3 meters away showing head to legs and floor, "
-        "deep depth of field f/8 keeping room signage and furniture sharp, unposed, not looking at camera, ",
+        "28mm full-length vertical candid photo from 3.2m away showing head to legs and floor, "
+        "thighs and knees visible, sharp f/8 background details, unposed. ",
     ),
     "close": (
         1024, 1024,
-        "close-range candid detail photograph focusing on torso, hips, displaced clothing gap "
-        "and direct skin-to-skin physical contact, visible pores, realistic skin texture and seam tension, ",
+        "Close-range candid detail photo focusing on torso, hips, displaced clothing gap and direct skin contact, "
+        "sharp focus on skin pores and fabric seam tension. ",
     ),
 }
 
@@ -50,34 +49,6 @@ EXPR_HINT_RE = re.compile(
 )
 
 
-def load_flux_spec() -> dict:
-    if META_FILE.is_file():
-        try:
-            spec = json.loads(META_FILE.read_text(encoding="utf-8"))
-            if spec.get("mode") == "unet":
-                if (Path("/workspace/ComfyUI/models/diffusion_models") / spec.get("unet_name", "")).is_file():
-                    return spec
-            elif (Path("/workspace/ComfyUI/models/checkpoints") / spec.get("ckpt_name", "")).is_file():
-                return spec
-        except Exception:
-            pass
-    ckpt_dir = Path("/workspace/ComfyUI/models/checkpoints")
-    for n in ("fluxed_up_13.1_fp8.safetensors", "fluxed_up_5.1_fp8.safetensors", "flux1-dev-fp8.safetensors"):
-        if (ckpt_dir / n).is_file():
-            return {"mode": "checkpoint", "ckpt_name": n, "is_nsfw_finetune": "fluxed_up" in n}
-    return {"mode": "checkpoint", "ckpt_name": "flux1-dev-fp8.safetensors", "is_nsfw_finetune": False}
-
-
-def available_nodes() -> set[str]:
-    try:
-        r = requests.get(f"{C.comfy_base()}/object_info", timeout=15)
-        if r.status_code == 200:
-            return set(r.json().keys())
-    except Exception:
-        pass
-    return set()
-
-
 def section(md: str, name: str) -> str:
     m = re.search(rf"## {name}[^\n]*\n+```\n(.*?)```", md, re.S)
     return m.group(1).strip() if m else ""
@@ -85,8 +56,7 @@ def section(md: str, name: str) -> str:
 
 def clean_prompt(raw: str, framing: str) -> str:
     cleaned = PORTRAIT_TRAP_RE.sub("", raw).strip(" ,")
-    prefix = FRAMING_SPECS[framing][2]
-    out = f"{prefix}{cleaned}"
+    out = f"{FRAMING_SPECS[framing][2]}{cleaned}"
     if not EXPR_HINT_RE.search(cleaned):
         out += ", deadpan matter-of-fact expression"
     if "no blush" not in out.lower():
@@ -97,7 +67,7 @@ def clean_prompt(raw: str, framing: str) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("block", nargs="?", default="")
-    ap.add_argument("--raw-prompt", default="", help="ブロックを使わず英語プロンプトを直接指定")
+    ap.add_argument("--raw-prompt", default="")
     ap.add_argument("--framing", default="wide", choices=["wide", "two", "tall", "close"])
     ap.add_argument("--n", type=int, default=1)
     ap.add_argument("--width", type=int, default=0)
@@ -106,6 +76,8 @@ def main() -> int:
     ap.add_argument("--nude", type=float, default=0.0)
     ap.add_argument("--fast", action="store_true")
     ap.add_argument("--hires", action="store_true")
+    ap.add_argument("--guidance", type=float, default=3.1)
+    ap.add_argument("--sampler", default="dpmpp_2m", choices=["dpmpp_2m", "euler", "heun"])
     ap.add_argument("--seed", type=int, default=-1)
     a = ap.parse_args()
 
@@ -117,7 +89,6 @@ def main() -> int:
     else:
         print("ブロックファイルまたは --raw-prompt を指定してください")
         return 1
-
     if not pos_raw:
         print("POSITIVE プロンプトが空です")
         return 1
@@ -126,8 +97,8 @@ def main() -> int:
     width = a.width if a.width > 0 else fw
     height = a.height if a.height > 0 else fh
 
-    spec = load_flux_spec()
-    nodes = available_nodes()
+    spec = C.load_flux_spec()
+    nodes = C.available_nodes()
     pos = clean_prompt(pos_raw, a.framing)
 
     need_unlock = a.unlock or (not spec.get("is_nsfw_finetune", False) and a.nude > 0)
@@ -136,20 +107,18 @@ def main() -> int:
 
     use_fast = a.fast and HYPER_LORA.is_file()
     steps = 8 if use_fast else 28
+    sampler = "euler" if use_fast else a.sampler
     scheduler = "simple" if use_fast else "beta"
 
     C.purge()
     mname = spec.get("unet_name") or spec.get("ckpt_name")
-    mode_str = "⚡Hyper 8-step" if use_fast else ("💎標準28-step+1.4xHires" if a.hires else "💎標準28-step")
-    print(f"[{mode_str}] model={mname} framing={a.framing}({width}x{height})")
+    h_tag = "+1.35xDeWax" if a.hires and not use_fast else ""
+    print(f"[steps={steps}{h_tag} sampler={sampler} guidance={a.guidance}] model={mname} framing={a.framing}({width}x{height})")
 
     for i in range(a.n):
         seed = a.seed if a.seed >= 0 else int(time.time() * 1000) % 10**9 + i
         wf: dict = {
-            "6": {
-                "class_type": "EmptySD3LatentImage",
-                "inputs": {"width": width, "height": height, "batch_size": 1},
-            },
+            "6": {"class_type": "EmptySD3LatentImage", "inputs": {"width": width, "height": height, "batch_size": 1}},
         }
         if spec.get("mode") == "unet":
             wf["1"] = {"class_type": "UNETLoader", "inputs": {"unet_name": spec["unet_name"], "weight_dtype": "default"}}
@@ -168,10 +137,19 @@ def main() -> int:
                 "class_type": "LoraLoader",
                 "inputs": {
                     "model": model_src, "clip": clip_src,
-                    "lora_name": UNLOCK_LORA.name, "strength_model": 0.6, "strength_clip": 0.6,
+                    "lora_name": UNLOCK_LORA.name, "strength_model": 0.45, "strength_clip": 0.45,
                 },
             }
             model_src, clip_src = ["10", 0], ["10", 1]
+
+        extra_lora = spec.get("realism_lora")
+        if extra_lora and (Path("/workspace/ComfyUI/models/loras") / extra_lora).is_file():
+            st = float(spec.get("realism_lora_strength", 0.40))
+            wf["15"] = {
+                "class_type": "LoraLoaderModelOnly",
+                "inputs": {"model": model_src, "lora_name": extra_lora, "strength_model": st},
+            }
+            model_src = ["15", 0]
 
         if use_fast:
             wf["11"] = {
@@ -183,7 +161,7 @@ def main() -> int:
         wf["4"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": clip_src, "text": pos}}
         pos_src = ["4", 0]
         if "FluxGuidance" in nodes and not use_fast:
-            wf["12"] = {"class_type": "FluxGuidance", "inputs": {"conditioning": pos_src, "guidance": 2.2}}
+            wf["12"] = {"class_type": "FluxGuidance", "inputs": {"conditioning": ["4", 0], "guidance": a.guidance}}
             pos_src = ["12", 0]
 
         wf["5"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": clip_src, "text": neg}}
@@ -197,25 +175,29 @@ def main() -> int:
                 "seed": seed,
                 "steps": steps,
                 "cfg": 1.0,
-                "sampler_name": "euler",
+                "sampler_name": sampler,
                 "scheduler": scheduler,
                 "denoise": 1.0,
             },
         }
         wf["8"] = {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": vae_src}}
-        final_img_src = ["8", 0]
+        final_src = ["8", 0]
 
-        if a.hires and "ImageScaleBy" in nodes:
+        if a.hires and (not use_fast) and "ImageScaleBy" in nodes:
             wf["20"] = {
                 "class_type": "ImageScaleBy",
-                "inputs": {"image": ["8", 0], "upscale_method": "lanczos", "scale_by": 1.4},
+                "inputs": {"image": ["8", 0], "upscale_method": "lanczos", "scale_by": 1.35},
             }
+            hires_pos = ["4", 0]
+            if "FluxGuidance" in nodes:
+                wf["24"] = {"class_type": "FluxGuidance", "inputs": {"conditioning": ["4", 0], "guidance": 1.90}}
+                hires_pos = ["24", 0]
             wf["21"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["20", 0], "vae": vae_src}}
             wf["22"] = {
                 "class_type": "KSampler",
                 "inputs": {
                     "model": model_src,
-                    "positive": pos_src,
+                    "positive": hires_pos,
                     "negative": ["5", 0],
                     "latent_image": ["21", 0],
                     "seed": seed + 77,
@@ -223,14 +205,13 @@ def main() -> int:
                     "cfg": 1.0,
                     "sampler_name": "euler",
                     "scheduler": "beta",
-                    "denoise": 0.38,
+                    "denoise": 0.32,
                 },
             }
             wf["23"] = {"class_type": "VAEDecode", "inputs": {"samples": ["22", 0], "vae": vae_src}}
-            final_img_src = ["23", 0]
+            final_src = ["23", 0]
 
-        wf["9"] = {"class_type": "SaveImage", "inputs": {"filename_prefix": "Tmp", "images": final_img_src}}
-
+        wf["9"] = {"class_type": "SaveImage", "inputs": {"filename_prefix": "TmpStill", "images": final_src}}
         out, err = C.run(wf, 1200)
         if err:
             print("失敗:", err)
