@@ -1,24 +1,32 @@
 positive_suffix: >
-  photorealistic, raw candid photo, natural skin texture, authentic fabric tension,
-  realistic indoor lighting
+  unedited raw candid photograph, harsh realistic indoor fluorescent lighting,
+  natural imperfect skin texture with visible pores, sharp background without artificial bokeh,
+  authentic fabric creases and tension, slight natural sensor grain
 
 positive_guard: >
-  no blush, even skin tone, five distinct fingers, separated digits
+  no blush, even skin tone
 
 default_ng:
 - blush
 - rosy cheeks
 - mannequin
+- wax skin
+- smooth plastic skin
+- airbrushed skin
+- studio bokeh
 - watermark
 - text overlay
 - extra limbs
-- fused fingers
 - cartoon
 - anime
+- cgi
+- 3d render
 
+# カメラの角度・向きのみを定義（wide/two/tall/close の距離指定と衝突させない）
 camera_rules:
-  paizuri: "high angle view looking down at chest"
-  contact: "true side view close-up, perpendicular to the contact point"
-  hole: "side close-up at chest height, clear view of the fabric opening"
-  public: "room interior and wall sign visible in frame, full body to knee-up"
-  squat: "low angle side view, clear lower-body geometry"
+  sokutei: "three-quarter side angle showing standing body measurement interaction with a tailor tape measure wrapped around torso"
+  contact: "three-quarter perpendicular side angle clearly showing the point of physical body contact"
+  hole: "angled side view at torso level clearly showing the displaced clothing opening"
+  paizuri: "high-angle view looking down toward chest and torso"
+  squat: "low-angle side view showing squatting lower-body geometry"
+  public: "eye-level documentary angle showing surrounding room fixtures and wall notice sign"
