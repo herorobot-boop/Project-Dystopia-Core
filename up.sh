@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-# 初回起動時にテンプレートが ComfyUI を展開中なら完了まで待機（最大60秒）
 for _ in $(seq 1 30); do
   if [ -f /workspace/ComfyUI/main.py ] || [ -f /workspace/runpod-slim/ComfyUI/main.py ]; then
     break
@@ -10,7 +9,6 @@ for _ in $(seq 1 30); do
   sleep 2
 done
 
-# RunPod公式ComfyUIテンプレート(/workspace/runpod-slim/ComfyUI)とのパス互換リンク
 if [ ! -e /workspace/ComfyUI ] && [ -d /workspace/runpod-slim/ComfyUI ]; then
   ln -s /workspace/runpod-slim/ComfyUI /workspace/ComfyUI
   echo "🔗 /workspace/ComfyUI -> /workspace/runpod-slim/ComfyUI リンク作成完了"
@@ -26,7 +24,25 @@ if [ -d "$ROOT/.git" ]; then
 elif [ ! -d "$ROOT" ]; then
   git clone https://github.com/herorobot-boop/Project-Dystopia-Core.git "$ROOT"
 fi
-cd "$ROOT" 2>/dev/null \vert{}\vert{} { echo "❌ $ROOT が無い"; exit 1; }
+if ! cd "$ROOT" 2>/dev/null; then
+  echo "❌ $ROOT が見つかりません"
+  exit 1
+fi
+
+# ペースト時の \vert{} エスケープ混入があれば自動修復
+python3 - <<'PYEOF'
+from pathlib import Path
+root = Path("/workspace/Project-Dystopia-Core")
+fixed = []
+for p in sorted(root.rglob("*")):
+    if p.is_file() and ".git" not in p.parts:
+        data = p.read_bytes()
+        if b"\\vert{}" in data:
+            p.write_bytes(data.replace(b"\\vert{}", b"|"))
+            fixed.append(str(p.relative_to(root)))
+if fixed:
+    print("🔧 エスケープ自動修復:", fixed)
+PYEOF
 
 resolve_py() {
   local cand
@@ -43,10 +59,10 @@ resolve_py() {
 
 PY=$(resolve_py)
 SYS_PY=/usr/local/bin/python3
-[ -x "$SYS_PY" ] \vert{}\vert{} SYS_PY=$(command -v python3)
+[ -x "$SYS_PY" ] || SYS_PY=$(command -v python3)
 echo "🐍 使用Python: $PY"
 
-mkdir -p out/raw out/selected out/rejected out/ref data/stories dist/presets
+mkdir -p out/raw out/selected out/rejected out/ref out/by_place data/stories dist/presets
 
 for p in "$PY" "$SYS_PY"; do
   if [ -x "$p" ] && ! "$p" -c "import yaml, requests, PIL" 2>/dev/null; then
