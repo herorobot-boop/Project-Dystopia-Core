@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""YAMLから dist/blocks/<engine>/<id>.md と dist/INDEX.md を生成する。"""
+"""YAMLから dist/blocks/<engine>/<id>.md・dist/presets/<id>.tsv・dist/INDEX.md を生成する。"""
 from __future__ import annotations
 import random
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +20,30 @@ CUP_MAP = {
     "F": "very large breasts, F cup",
     "G": "huge breasts, G cup",
 }
+
+TAG_ALIAS = {
+    "パイズリ": "paizuri",
+    "paizuri": "paizuri",
+    "手コキ": "handjob",
+    "handjob": "handjob",
+    "接触": "contact",
+    "密着": "contact",
+    "挿入": "contact",
+    "穴": "hole",
+    "切れ込み": "hole",
+    "隙間": "hole",
+    "しゃがみ": "squat",
+    "常識改編": "public",
+    "多人数": "public",
+}
+
+# 汎用タグ(public/常識改編)に個別フェチアングルが潰されないよう優先順を固定
+CAMERA_PRIORITY = ("hole", "contact", "paizuri", "squat", "public")
+
+PORTRAIT_TRAP_RE = re.compile(
+    r"\b(medium\s+shot|upper\s+body|bust\s+shot|close-up\s+portrait|portrait\s+of|headshot|shot\s+on\s+50mm\s+lens|50mm\s+lens)\b,?\s*",
+    re.I,
+)
 
 
 def load_yaml(path: Path) -> dict:
@@ -38,6 +63,27 @@ def ascii_only(items) -> list[str]:
         if s and s.isascii():
             out.append(s)
     return out
+
+
+def tags_to_english(items) -> list[str]:
+    out = []
+    for raw in items:
+        key = str(raw).strip()
+        mapped = TAG_ALIAS.get(key, key)
+        if mapped and mapped.isascii() and mapped not in out:
+            out.append(mapped)
+    return out
+
+
+def pick_camera_rule(raw_tags: list, camera_rules: dict) -> str:
+    mapped = {TAG_ALIAS.get(str(t).strip(), str(t).strip()) for t in raw_tags if str(t).strip()}
+    for key in CAMERA_PRIORITY:
+        if key in mapped and key in camera_rules:
+            return str(camera_rules[key]).strip()
+    for key, rule in camera_rules.items():
+        if key in mapped:
+            return str(rule).strip()
+    return ""
 
 
 def auto_roll_cast(rid: str, cast_conf: dict) -> str:
@@ -80,10 +126,15 @@ def dedupe_csv(text: str) -> str:
 def compose(record: dict, style: dict, camera_rules: dict, cast_conf: dict):
     parts: list[str] = []
     rid = str(record.get("id", "default"))
+    raw_tags = record.get("tags") or []
+
+    camera = pick_camera_rule(raw_tags, camera_rules)
+    if camera:
+        parts.append(camera)
 
     place = str(record.get("place") or "").strip()
     if place.isascii():
-        parts.append(place)
+        parts.append(place.replace("_", " "))
 
     cast = record.get("cast") or {}
     note = str(cast.get("cast_note") or "").strip()
@@ -101,10 +152,11 @@ def compose(record: dict, style: dict, camera_rules: dict, cast_conf: dict):
         parts.append(flatten(props))
 
     seed_text = str(record.get("prompt_seed") or "").strip()
+    seed_text = PORTRAIT_TRAP_RE.sub("", seed_text).strip(" ,")
     if seed_text:
         parts.append(seed_text)
 
-    eng_tags = ascii_only(record.get("tags") or [])
+    eng_tags = tags_to_english(raw_tags)
     if eng_tags:
         parts.append(flatten(eng_tags))
 
@@ -120,12 +172,6 @@ def compose(record: dict, style: dict, camera_rules: dict, cast_conf: dict):
     negative_items = list(style.get("default_ng") or []) + list(record.get("ng") or [])
     negative = dedupe_csv(flatten(negative_items))
 
-    camera = ""
-    tag_set = set(record.get("tags") or [])
-    for key, rule in camera_rules.items():
-        if key in tag_set:
-            camera = rule
-            break
     return positive, negative, camera
 
 
@@ -142,6 +188,8 @@ def main() -> int:
         return 1
 
     DIST.mkdir(parents=True, exist_ok=True)
+    preset_dir = DIST / "presets"
+    preset_dir.mkdir(parents=True, exist_ok=True)
     index_rows: list[str] = []
     built = 0
 
@@ -180,6 +228,21 @@ def main() -> int:
         ]
         if camera:
             body += ["## 画角", "", camera, ""]
+
+        edits = record.get("edits")
+        motion_prompt = str(record.get("motion_prompt") or "").strip()
+        if isinstance(edits, list) and len(edits) >= 2:
+            e1, e2 = str(edits[0]).strip(), str(edits[1]).strip()
+            (preset_dir / f"{rid}.tsv").write_text(f"{e1}\n{e2}\n{motion_prompt}\n", encoding="utf-8")
+            body += [
+                "## 差分・動画設計図",
+                "",
+                f"- EDIT_1: `{e1}`",
+                f"- EDIT_2: `{e2}`",
+                f"- MOTION: `{motion_prompt}`",
+                "",
+            ]
+
         beats = record.get("beats", [])
         if beats:
             body += ["## ビート（動画化するときの順序）", ""]
