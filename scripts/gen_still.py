@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""土台＆ハードNSFW直接生成エンジン。
-- .active_flux.json から本命NSFW実写Fluxモデル(Checkpoint/UNET両方)を自動選択
-- 証明写真誘発ワード(medium shot等)を除去し、画角プリセット(wide/two/tall/close)を先頭ロック
+"""土台＆直接生成エンジン。
+- 証明写真誘発ワード(medium shot / 50mm portrait等)を除去し、画角プリセット(wide/two/tall/close)を先頭ロック
+- 古い単体LoRAの常時混入(0.35)を廃止(既定0.0)
 - FluxGuidance(2.2) + beta スケジューラ + 任意の --hires (1.4倍ディテール強化) 対応
 """
 import argparse
@@ -39,13 +39,13 @@ FRAMING_SPECS = {
     ),
     "close": (
         1024, 1024,
-        "50mm close-range candid detail photograph focusing on torso, hips, displaced clothing gap "
+        "close-range candid detail photograph focusing on torso, hips, displaced clothing gap "
         "and direct skin-to-skin physical contact, visible pores, realistic skin texture and seam tension, ",
     ),
 }
 
 PORTRAIT_TRAP_RE = re.compile(
-    r"\b(medium\s+shot|upper\s+body|bust\s+shot|close-up\s+portrait|portrait\s+of|headshot|looking\s+at\s+viewer|looking\s+at\s+camera)\b,?\s*",
+    r"\b(medium\s+shot|upper\s+body|bust\s+shot|close-up\s+portrait|portrait\s+of|headshot|50mm\s+lens|50mm|looking\s+at\s+viewer|looking\s+at\s+camera)\b,?\s*",
     re.I,
 )
 
@@ -53,12 +53,17 @@ PORTRAIT_TRAP_RE = re.compile(
 def load_flux_spec() -> dict:
     if META_FILE.is_file():
         try:
-            return json.loads(META_FILE.read_text(encoding="utf-8"))
+            spec = json.loads(META_FILE.read_text(encoding="utf-8"))
+            if spec.get("mode") == "unet":
+                if (Path("/workspace/ComfyUI/models/diffusion_models") / spec.get("unet_name", "")).is_file():
+                    return spec
+            elif (Path("/workspace/ComfyUI/models/checkpoints") / spec.get("ckpt_name", "")).is_file():
+                return spec
         except Exception:
             pass
     ckpt_dir = Path("/workspace/ComfyUI/models/checkpoints")
-    for n in ("fluxed_up_13.1_fp8.safetensors", "flux1-dev-fp8.safetensors"):
-        if (ckpt_dir / n).exists():
+    for n in ("fluxed_up_13.1_fp8.safetensors", "fluxed_up_5.1_fp8.safetensors", "flux1-dev-fp8.safetensors"):
+        if (ckpt_dir / n).is_file():
             return {"mode": "checkpoint", "ckpt_name": n, "is_nsfw_finetune": "fluxed_up" in n}
     return {"mode": "checkpoint", "ckpt_name": "flux1-dev-fp8.safetensors", "is_nsfw_finetune": False}
 
@@ -81,7 +86,10 @@ def section(md: str, name: str) -> str:
 def clean_prompt(raw: str, framing: str) -> str:
     cleaned = PORTRAIT_TRAP_RE.sub("", raw).strip(" ,")
     prefix = FRAMING_SPECS[framing][2]
-    return f"{prefix}{cleaned}, natural skin pores, raw unretouched photo, expressionless matter-of-fact face, no blush"
+    out = f"{prefix}{cleaned}"
+    if "no blush" not in out.lower():
+        out += ", expressionless matter-of-fact face, no blush"
+    return out
 
 
 def main() -> int:
@@ -93,9 +101,9 @@ def main() -> int:
     ap.add_argument("--width", type=int, default=0)
     ap.add_argument("--height", type=int, default=0)
     ap.add_argument("--unlock", action="store_true")
-    ap.add_argument("--nude", type=float, default=0.0, help="既定0.0(古い単体LoRA汚染を防止)")
-    ap.add_argument("--fast", action="store_true", help="Hyper-FLUX 8-step高速構図確認")
-    ap.add_argument("--hires", action="store_true", help="1.4倍高精細リファインパスを追加")
+    ap.add_argument("--nude", type=float, default=0.0)
+    ap.add_argument("--fast", action="store_true")
+    ap.add_argument("--hires", action="store_true")
     ap.add_argument("--seed", type=int, default=-1)
     a = ap.parse_args()
 
