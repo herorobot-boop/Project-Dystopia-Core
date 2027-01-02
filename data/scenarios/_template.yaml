@@ -2,6 +2,7 @@ id: e2_place_000
 title: 仮タイトル
 engine: E2
 place: 仮の場所
+place_en: ""
 tags:
 - custom_scene
 cast:
