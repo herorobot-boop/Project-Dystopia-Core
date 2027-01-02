@@ -148,9 +148,9 @@ resolve_hf_url() {
     echo "$u"
     return 0
   fi
-  "$PY" - "$u" <<'PYEOF'
-import json, re, sys, urllib.request
-u = sys.argv[1]
+  HF_TARGET_URL="$u" "$PY" <<'PYEOF'
+import json, os, re, sys, urllib.request
+u = os.environ.get("HF_TARGET_URL", "")
 m = re.match(r"https://huggingface\.co/([^/]+/[^/]+)/resolve/[^/]+/(.+)", u)
 if not m:
     sys.exit(1)
