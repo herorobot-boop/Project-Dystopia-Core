@@ -65,6 +65,13 @@ command -v git >/dev/null || fail "git が無い。git入りテンプレート�
 
 need=0
 missing_count=0
+if [ "$STAGE" = "core" ] || [ "$STAGE" = "all" ]; then
+  if [ ! -f "$COMFY/models/.active_flux.json" ]; then
+    need=$((need + 18253611008))
+    missing_count=$((missing_count + 1))
+  fi
+fi
+
 while IFS=$'\t' read -r url dest size sha; do
   [ -z "${url:-}" ] && continue
   st=$(stage_of "$dest")
@@ -99,6 +106,10 @@ echo "📦 [stage=$STAGE] 取得予定 約$(( need / 1073741824 ))GB / 空き ${
 command -v aria2c >/dev/null || { apt-get update -qq && apt-get install -y -qq aria2 >/dev/null; }
 command -v ffmpeg  >/dev/null || apt-get install -y -qq ffmpeg >/dev/null
 command -v aria2c >/dev/null || fail "aria2c 導入失敗"
+
+if [ "$STAGE" = "core" ] || [ "$STAGE" = "all" ]; then
+  "$PY" /workspace/Project-Dystopia-Core/scripts/fetch_nsfw_ckpt.py || fail "土台Fluxモデルの調達失敗" 2
+fi
 
 if [ "$STAGE" = "core" ] || [ "$STAGE" = "video" ] || [ "$STAGE" = "all" ]; then
   VHS_DIR="$COMFY/custom_nodes/ComfyUI-VideoHelperSuite"
