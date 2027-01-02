@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""import_tsv.py から呼ばれ、台帳1行を「土台生成 → マスク局所再描画 → (任意で)微動動画」で実行する。"""
+"""台帳1行を最適ルート分岐で実行する。
+- direct (既定本命): 接触・挿入・複数人は最初から一体生成 + 1.35倍De-Wax Hires
+- edit: 単独の着衣ズラしは Qwen-Edit + 自動差分マスク保護 + 低denoise仕上げ
+- inpaint: Crop & Stitch 局所切り出し拡大再描画
+"""
 from __future__ import annotations
 
 import argparse
@@ -31,8 +35,20 @@ EXPR_MAP = {
 }
 
 PUBLIC_PLACES = (
-    "shop", "toilet", "bath", "office", "train", "library",
-    "gym", "cafe", "kotatsu", "dressing", "fitting", "laundry", "este", "studio",
+    "shop", "toilet", "bath", "office", "train", "library", "gym",
+    "cafe", "kotatsu", "dressing", "fitting", "laundry", "este", "studio",
+)
+CONTACT_RE = re.compile(
+    r"\b(penetration|inserted|paizuri|handjob|blowjob|fellatio|vaginal|anal|sex|sumata|grinding|fingering|contact|two\s+people|man|clerk|male)\b",
+    re.I,
+)
+GROIN_RE = re.compile(
+    r"\b(panties|panty|skirt|vagina|pussy|penis|cock|penetration|inserted|groin|crotch|handjob|cum|creampie)\b",
+    re.I,
+)
+CHEST_RE = re.compile(
+    r"\b(nipple|nipples|breast|breasts|paizuri|bra|cleavage|chest|topless|lactation)\b",
+    re.I,
 )
 
 
@@ -48,7 +64,6 @@ def run_step(cmd: list[str], capture_only: bool = False) -> str:
 
 
 def pick_file(stdout: str, exts: tuple[str, ...] = ("png", "jpg", "jpeg", "webp")) -> str:
-    """`生成: [...]` 行を最優先で読み、期待する拡張子で絞る。"""
     suffixes = tuple(f".{e.lstrip('.')}" for e in exts)
     for line in reversed(stdout.splitlines()):
         m = GEN_LINE_RE.search(line)
@@ -71,42 +86,36 @@ def translate(text: str, mode: str) -> str:
     return lines[-1] if lines else t
 
 
-def infer_framing(place: str, instruction_raw: str) -> str:
-    low = instruction_raw.lower()
-    if low.startswith(("close-up", "pov")):
+def infer_framing(place: str, raw_instruction: str, concept_en: str) -> str:
+    raw_low = raw_instruction.strip().lower()
+    all_low = f"{raw_low} {concept_en.lower()}"
+    if raw_low.startswith(("close-up", "pov")) or "close-up" in raw_low:
         return "close"
-    if low.startswith("upper body"):
-        return "two"
     if any(k in place.lower() for k in PUBLIC_PLACES):
         return "wide"
+    if "two" in all_low or CONTACT_RE.search(all_low):
+        return "two"
     return "two"
 
 
-def infer_mask_preset(ins_en: str) -> str:
-    low = ins_en.lower()
-    has_chest = bool(re.search(r"\b(nipple|nipples|breast|breasts|paizuri|bra|cleavage|chest|topless)\b", low))
-    has_groin = bool(re.search(
-        r"\b(panties|panty|skirt|vagina|pussy|penis|cock|inserted|penetration|groin|crotch|handjob|cum|creampie)\b",
-        low,
-    ))
-    if has_chest and has_groin:
+def infer_preset(ins_en: str) -> str:
+    c, g = bool(CHEST_RE.search(ins_en)), bool(GROIN_RE.search(ins_en))
+    if c and g:
         return "both"
-    if has_chest:
+    if c:
         return "chest"
-    if re.search(r"\b(squat|squatting|kneeling|straddling|under\s+desk|kotatsu)\b", low):
-        return "lower"
     return "groin"
 
 
-def stash_by_place(src_file: Path, place: str) -> Path:
+def stash_by_place(src: Path, place: str) -> Path:
     BY_PLACE.mkdir(parents=True, exist_ok=True)
-    idx = 1
+    i = 1
     while True:
-        cand = BY_PLACE / f"{place}_{idx:02d}{src_file.suffix}"
+        cand = BY_PLACE / f"{place}_{i:02d}{src.suffix}"
         if not cand.exists():
-            shutil.copy2(src_file, cand)
+            shutil.copy2(src, cand)
             return cand
-        idx += 1
+        i += 1
 
 
 def main() -> int:
@@ -117,59 +126,77 @@ def main() -> int:
     ap.add_argument("--instruction", required=True)
     ap.add_argument("--motion", default="")
     ap.add_argument("--expression", default="")
-    ap.add_argument("--preset", default="auto", choices=["auto", "chest", "groin", "both", "lower"])
+    ap.add_argument("--route", default="auto", choices=["auto", "direct", "edit", "inpaint"])
     ap.add_argument("--framing", default="auto", choices=["auto", "wide", "two", "tall", "close"])
     ap.add_argument("--video-size", type=int, default=480, choices=[480, 576, 720])
     ap.add_argument("--fast", action="store_true")
-    ap.add_argument("--hires", action="store_true")
+    ap.add_argument("--no-hires", action="store_true")
     ap.add_argument("--no-video", action="store_true")
     a = ap.parse_args()
 
     skip_video = a.no_video or os.environ.get("GEN_NO_VIDEO") == "1"
-    framing = infer_framing(a.place, a.instruction) if a.framing == "auto" else a.framing
-
-    concept_en = translate(f"{a.place.replace('_', ' ')}, {a.concept}", "t2i")
-    concept_en = TRAP_RE.sub("", concept_en).strip(" ,")
-    if a.expression:
-        expr_tag = EXPR_MAP.get(a.expression.strip().lower(), a.expression.strip())
-        concept_en = f"{concept_en}, {expr_tag}"
-
-    print(f"[1/3] 土台生成 ({framing}): {a.title}")
-    gen_cmd = [PY, str(ROOT / "scripts" / "gen_still.py"), "--raw-prompt", concept_en, "--framing", framing, "--n", "1"]
-    if a.fast:
-        gen_cmd.append("--fast")
-    if a.hires:
-        gen_cmd.append("--hires")
-    base_name = pick_file(run_step(gen_cmd), ("png", "jpg", "jpeg", "webp"))
+    place_en = a.place.replace("_", " ").strip()
+    concept_body = TRAP_RE.sub("", translate(a.concept, "t2i")).strip(" ,")
 
     clean_ins = a.instruction.strip()
     while LEAD_FRAMING_RE.match(clean_ins):
         clean_ins = LEAD_FRAMING_RE.sub("", clean_ins).strip()
     ins_en = translate(clean_ins or a.instruction, "inpaint")
-    preset = infer_mask_preset(ins_en) if a.preset == "auto" else a.preset
 
-    print(f"[2/3] 局所マスク再描画 (preset={preset}): {base_name}")
-    inp_out = run_step([
-        PY, str(ROOT / "scripts" / "inpaint_still.py"),
-        str(RAW / base_name), ins_en, "--preset", preset, "--denoise", "0.92",
-    ])
-    still_name = pick_file(inp_out, ("png", "jpg", "jpeg", "webp"))
-    final_path = RAW / still_name
+    expr = EXPR_MAP.get(a.expression.strip().lower(), a.expression.strip())
+    # 先頭構図タグ除去前の元文字列 a.instruction で画角判定する
+    framing = infer_framing(a.place, a.instruction, concept_body) if a.framing == "auto" else a.framing
+
+    route = a.route
+    if route == "auto":
+        route = "direct" if (CONTACT_RE.search(f"{ins_en} {concept_body}") or framing in ("two", "wide")) else "edit"
+
+    print(f"[route={route} framing={framing}] {a.title}")
+    base_context = f"Inside {place_en}, {concept_body}" + (f", {expr}" if expr else "")
+
+    if route == "direct":
+        merged_prompt = f"Inside {place_en}, {concept_body}, {ins_en}" + (f", {expr}" if expr else "")
+        cmd = [PY, str(ROOT / "scripts" / "gen_still.py"), "--raw-prompt", merged_prompt, "--framing", framing, "--n", "1", "--unlock"]
+        if a.fast:
+            cmd.append("--fast")
+        elif not a.no_hires:
+            cmd.append("--hires")
+        final = RAW / pick_file(run_step(cmd))
+
+    elif route == "edit":
+        b_cmd = [PY, str(ROOT / "scripts" / "gen_still.py"), "--raw-prompt", base_context, "--framing", framing, "--n", "1"]
+        if not a.fast and not a.no_hires:
+            b_cmd.append("--hires")
+        base_name = pick_file(run_step(b_cmd))
+        e_out = run_step([PY, str(ROOT / "scripts" / "edit_route.py"), base_name, ins_en, "--context", base_context])
+        final = RAW / pick_file(e_out)
+
+    else:
+        b_cmd = [PY, str(ROOT / "scripts" / "gen_still.py"), "--raw-prompt", base_context, "--framing", framing, "--n", "1"]
+        if not a.fast and not a.no_hires:
+            b_cmd.append("--hires")
+        base_name = pick_file(run_step(b_cmd))
+        i_out = run_step([
+            PY, str(ROOT / "scripts" / "inpaint_still.py"),
+            base_name, ins_en, "--preset", infer_preset(ins_en), "--context", base_context,
+        ])
+        final = RAW / pick_file(i_out)
 
     if not skip_video and a.motion.strip():
         motion_en = translate(a.motion, "motion")
-        print(f"[3/3] 微動動画化: {still_name}")
         subprocess.run(["bash", str(ROOT / "scripts" / "provision.sh"), "video"], check=True)
-        vid_cmd = [PY, str(ROOT / "scripts" / "wan5b_i2v.py"), str(final_path), motion_en]
+        vid = [PY, str(ROOT / "scripts" / "wan5b_i2v.py"), str(final), motion_en]
         if a.fast:
-            vid_cmd.extend(["--fast", "--frames", "81", "--size", "480"])
+            vid.extend(["--fast", "--frames", "81", "--size", "480"])
         else:
-            vid_cmd.extend(["--frames", "121", "--size", str(a.video_size)])
-        vid_out = run_step(vid_cmd)
-        final_path = RAW / pick_file(vid_out, ("mp4", "webm"))
+            vid.extend(["--frames", "121", "--size", str(a.video_size)])
+        try:
+            final = RAW / pick_file(run_step(vid), ("mp4", "webm"))
+        except SystemExit:
+            print("⚠ 動画名が取れないため静止画を成果物として保存します")
 
-    placed = stash_by_place(final_path, a.place)
-    print(f"🏷️ [Place Stash] {final_path.name} -> out/by_place/{placed.name} 保存完了")
+    placed = stash_by_place(final, a.place)
+    print(f"🏷️ [Place Stash] {final.name} -> out/by_place/{placed.name} 保存完了")
     return 0
 
 
