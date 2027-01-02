@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""日本語1行 → ローカルLLM → 女優抽選(cast.yaml) → YAML → build。"""
+"""日本語1行 → ローカルLLM(Ollama互換) → 女優抽選(cast.yaml) → YAML → build。"""
 import argparse
 import os
 import random
@@ -35,6 +35,18 @@ def _live_port() -> str | None:
         except Exception:
             continue
     return None
+
+
+def _pick_model(port: str) -> str:
+    try:
+        r = requests.get(f"http://127.0.0.1:{port}/v1/models", timeout=3)
+        if r.status_code == 200:
+            data = r.json().get("data", [])
+            if data and data[0].get("id"):
+                return data[0]["id"]
+    except Exception:
+        pass
+    return "dystopia-llm"
 
 
 def ensure_llm() -> str | None:
@@ -76,7 +88,6 @@ def roll_cast_string() -> str:
 
 
 def clean(text: str) -> str:
-    # 1. <think>...</think> の思考ブロックを中身ごと完全に削除
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.S | re.I)
     if "<think>" in text.lower():
         text = re.split(r"<think>", text, flags=re.I)[0]
@@ -89,6 +100,8 @@ def clean(text: str) -> str:
         if not t or len(t) > 65:
             continue
         if not re.fullmatch(r"[A-Za-z0-9 \-_'/()]+", t):
+            continue
+        if t.lower() in ("medium shot", "upper body", "portrait"):
             continue
         tags.append(t)
     return ", ".join(list(dict.fromkeys(tags))[:45])
@@ -112,6 +125,7 @@ def main() -> int:
 
     llm_url = f"http://127.0.0.1:{port}/v1/chat/completions"
     body = {
+        "model": _pick_model(port),
         "messages": [
             {"role": "system", "content": SYS.read_text(encoding="utf-8")},
             {"role": "user", "content": a.situation},
@@ -175,7 +189,7 @@ def main() -> int:
         print("⚠ 検品NG。上を直してから build すること")
         return 1
     subprocess.run([sys.executable, str(ROOT / "scripts" / "build.py")], check=True)
-    print(f"\n次: bash run.sh still {target.stem} --n 3")
+    print(f"\n✅ ブロック登録完了: {target.stem}")
     return 0
 
 
