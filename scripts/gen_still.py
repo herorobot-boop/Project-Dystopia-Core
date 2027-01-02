@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""土台＆一体直接生成エンジン。
-- 1段目: dpmpp_2m + beta / FluxGuidance 3.1 で複数人の骨格・指・小道具を安定化
-- 2段目(--hires): 1.35倍拡大 + FluxGuidance 1.90 / denoise 0.32 でFlux特有のワックス肌を剥がす
-- realism_lora(スナップ質感) + nsfw_lora(行為補強) の2枠同時適用に対応
+"""土台＆一体直接生成エンジン（Flux本命NSFW / Qwen-Image 20B 両対応）。
+- --base flux (既定): 本命NSFW Flux (dpmpp_2m + beta / Guidance 3.1 → Hires 1.90 De-Wax)
+- --base qwen: Qwen-Image 20B FP8 (多人数・空間配置・看板文字向け / CFG 4.0 + AuraFlow shift 3.0)
 """
 import argparse
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -13,9 +13,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _common as C
 
-HYPER_LORA = Path("/workspace/ComfyUI/models/loras/Hyper-FLUX.1-dev-8steps-lora.safetensors")
-UNLOCK_LORA = Path("/workspace/ComfyUI/models/loras/aidmaNSFWunlock-FLUX-V0.2.safetensors")
+CONF_FILE = C.ROOT / "config" / "nsfw_model.txt"
+UNET_DIR = Path("/workspace/ComfyUI/models/diffusion_models")
 LORA_DIR = Path("/workspace/ComfyUI/models/loras")
+HYPER_LORA = LORA_DIR / "Hyper-FLUX.1-dev-8steps-lora.safetensors"
+UNLOCK_LORA = LORA_DIR / "aidmaNSFWunlock-FLUX-V0.2.safetensors"
 
 FRAMING_SPECS = {
     "wide": (
@@ -50,6 +52,18 @@ EXPR_HINT_RE = re.compile(
 )
 
 
+def read_nsfw_conf() -> dict[str, str]:
+    out: dict[str, str] = {}
+    if CONF_FILE.is_file():
+        for line in CONF_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
 def section(md: str, name: str) -> str:
     m = re.search(rf"## {name}[^\n]*\n+```\n(.*?)```", md, re.S)
     return m.group(1).strip() if m else ""
@@ -65,10 +79,30 @@ def clean_prompt(raw: str, framing: str) -> str:
     return out
 
 
+def build_qwen_spec() -> dict:
+    conf = read_nsfw_conf()
+    unet = conf.get("qwen_unet") or "qwen_image_fp8_e4m3fn.safetensors"
+    if not (UNET_DIR / unet).is_file():
+        rc = subprocess.run([sys.executable, str(C.ROOT / "scripts" / "fetch_nsfw_ckpt.py"), "--qwen"]).returncode
+        if rc != 0 or not (UNET_DIR / unet).is_file():
+            raise SystemExit(f"❌ Qwen-Image UNET ({unet}) のオンデマンド取得に失敗しました")
+    try:
+        q_st = float(conf.get("qwen_lora_strength") or "0.65")
+    except ValueError:
+        q_st = 0.65
+    return {
+        "mode": "qwen",
+        "unet_name": unet,
+        "qwen_lora": conf.get("qwen_lora", "").strip(),
+        "qwen_lora_strength": q_st,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("block", nargs="?", default="")
     ap.add_argument("--raw-prompt", default="")
+    ap.add_argument("--base", default="auto", choices=["auto", "flux", "qwen"])
     ap.add_argument("--framing", default="wide", choices=["wide", "two", "tall", "close"])
     ap.add_argument("--n", type=int, default=1)
     ap.add_argument("--width", type=int, default=0)
@@ -98,75 +132,112 @@ def main() -> int:
     width = a.width if a.width > 0 else fw
     height = a.height if a.height > 0 else fh
 
-    spec = C.load_flux_spec()
+    flux_spec = C.load_flux_spec()
+    engine = flux_spec.get("base_engine", "flux") if a.base == "auto" else a.base
+    is_qwen = (engine == "qwen")
+    spec = build_qwen_spec() if is_qwen else flux_spec
+
     nodes = C.available_nodes()
     pos = clean_prompt(pos_raw, a.framing)
 
-    need_unlock = a.unlock or (not spec.get("is_nsfw_finetune", False) and a.nude > 0)
-    if need_unlock and not spec.get("is_nsfw_finetune", False):
-        pos = "aidmaNSFWunlock, " + pos
-
-    use_fast = a.fast and HYPER_LORA.is_file()
-    steps = 8 if use_fast else 28
-    sampler = "euler" if use_fast else a.sampler
-    scheduler = "simple" if use_fast else "beta"
+    if is_qwen:
+        use_fast = False
+        need_unlock = False
+        steps, sampler, scheduler, cfg = 30, "euler", "beta", 4.0
+        neg_text = neg or "wax skin, plastic skin, anime, cartoon, watermark, text overlay, deformed hands"
+    else:
+        need_unlock = a.unlock or (not spec.get("is_nsfw_finetune", False) and a.nude > 0)
+        if need_unlock and not spec.get("is_nsfw_finetune", False):
+            pos = "aidmaNSFWunlock, " + pos
+        use_fast = a.fast and HYPER_LORA.is_file()
+        steps = 8 if use_fast else 28
+        sampler = "euler" if use_fast else a.sampler
+        scheduler = "simple" if use_fast else "beta"
+        cfg = 1.0
+        neg_text = neg
 
     C.purge()
     mname = spec.get("source") or spec.get("unet_name") or spec.get("ckpt_name")
-    h_tag = "+1.35xDeWax" if a.hires and not use_fast else ""
-    print(f"[steps={steps}{h_tag} sampler={sampler} guidance={a.guidance}] model={mname} framing={a.framing}({width}x{height})")
+    h_tag = "+1.35xHires" if a.hires and not use_fast else ""
+    print(f"[{engine.upper()} steps={steps}{h_tag} sampler={sampler} cfg={cfg}] model={mname} framing={a.framing}({width}x{height})")
 
     for i in range(a.n):
         seed = a.seed if a.seed >= 0 else int(time.time() * 1000) % 10**9 + i
         wf: dict = {
             "6": {"class_type": "EmptySD3LatentImage", "inputs": {"width": width, "height": height, "batch_size": 1}},
         }
-        if spec.get("mode") == "unet":
+
+        if is_qwen:
             wf["1"] = {"class_type": "UNETLoader", "inputs": {"unet_name": spec["unet_name"], "weight_dtype": "default"}}
             wf["2"] = {
-                "class_type": "DualCLIPLoader",
-                "inputs": {"clip_name1": spec["clip_l"], "clip_name2": spec["t5"], "type": "flux"},
+                "class_type": "CLIPLoader",
+                "inputs": {"clip_name": "qwen_2.5_vl_7b_fp8_scaled.safetensors", "type": "qwen_image"},
             }
-            wf["3"] = {"class_type": "VAELoader", "inputs": {"vae_name": spec["vae"]}}
+            wf["3"] = {"class_type": "VAELoader", "inputs": {"vae_name": "qwen_image_vae.safetensors"}}
             model_src, clip_src, vae_src = ["1", 0], ["2", 0], ["3", 0]
-        else:
-            wf["1"] = {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": spec["ckpt_name"]}}
-            model_src, clip_src, vae_src = ["1", 0], ["1", 1], ["1", 2]
 
-        if need_unlock and UNLOCK_LORA.is_file():
-            wf["10"] = {
-                "class_type": "LoraLoader",
-                "inputs": {
-                    "model": model_src, "clip": clip_src,
-                    "lora_name": UNLOCK_LORA.name, "strength_model": 0.45, "strength_clip": 0.45,
-                },
-            }
-            model_src, clip_src = ["10", 0], ["10", 1]
-
-        for idx_node, key_name in (("15", "realism_lora"), ("16", "nsfw_lora")):
-            lname = spec.get(key_name)
-            if lname and (LORA_DIR / lname).is_file():
-                st = float(spec.get(f"{key_name}_strength", 0.40))
-                wf[idx_node] = {
+            qlora = spec.get("qwen_lora")
+            if qlora and (LORA_DIR / qlora).is_file():
+                wf["10"] = {
                     "class_type": "LoraLoaderModelOnly",
-                    "inputs": {"model": model_src, "lora_name": lname, "strength_model": st},
+                    "inputs": {"model": model_src, "lora_name": qlora, "strength_model": spec["qwen_lora_strength"]},
                 }
-                model_src = [idx_node, 0]
+                model_src = ["10", 0]
 
-        if use_fast:
-            wf["11"] = {
-                "class_type": "LoraLoaderModelOnly",
-                "inputs": {"model": model_src, "lora_name": HYPER_LORA.name, "strength_model": 0.125},
-            }
-            model_src = ["11", 0]
+            if "ModelSamplingAuraFlow" in nodes:
+                wf["25"] = {"class_type": "ModelSamplingAuraFlow", "inputs": {"model": model_src, "shift": 3.0}}
+                model_src = ["25", 0]
 
-        wf["4"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": clip_src, "text": pos}}
-        pos_src = ["4", 0]
-        if "FluxGuidance" in nodes and not use_fast:
-            wf["12"] = {"class_type": "FluxGuidance", "inputs": {"conditioning": ["4", 0], "guidance": a.guidance}}
-            pos_src = ["12", 0]
+            wf["4"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": clip_src, "text": pos}}
+            wf["5"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": clip_src, "text": neg_text}}
+            pos_src = ["4", 0]
+        else:
+            if spec.get("mode") == "unet":
+                wf["1"] = {"class_type": "UNETLoader", "inputs": {"unet_name": spec["unet_name"], "weight_dtype": "default"}}
+                wf["2"] = {
+                    "class_type": "DualCLIPLoader",
+                    "inputs": {"clip_name1": spec["clip_l"], "clip_name2": spec["t5"], "type": "flux"},
+                }
+                wf["3"] = {"class_type": "VAELoader", "inputs": {"vae_name": spec["vae"]}}
+                model_src, clip_src, vae_src = ["1", 0], ["2", 0], ["3", 0]
+            else:
+                wf["1"] = {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": spec["ckpt_name"]}}
+                model_src, clip_src, vae_src = ["1", 0], ["1", 1], ["1", 2]
 
-        wf["5"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": clip_src, "text": neg}}
+            if need_unlock and UNLOCK_LORA.is_file():
+                wf["10"] = {
+                    "class_type": "LoraLoader",
+                    "inputs": {
+                        "model": model_src, "clip": clip_src,
+                        "lora_name": UNLOCK_LORA.name, "strength_model": 0.45, "strength_clip": 0.45,
+                    },
+                }
+                model_src, clip_src = ["10", 0], ["10", 1]
+
+            for idx_node, key_name in (("15", "realism_lora"), ("16", "nsfw_lora")):
+                lname = spec.get(key_name)
+                if lname and (LORA_DIR / lname).is_file():
+                    st = float(spec.get(f"{key_name}_strength", spec.get("realism_strength", 0.30)))
+                    wf[idx_node] = {
+                        "class_type": "LoraLoaderModelOnly",
+                        "inputs": {"model": model_src, "lora_name": lname, "strength_model": st},
+                    }
+                    model_src = [idx_node, 0]
+
+            if use_fast:
+                wf["11"] = {
+                    "class_type": "LoraLoaderModelOnly",
+                    "inputs": {"model": model_src, "lora_name": HYPER_LORA.name, "strength_model": 0.125},
+                }
+                model_src = ["11", 0]
+
+            wf["4"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": clip_src, "text": pos}}
+            wf["5"] = {"class_type": "CLIPTextEncode", "inputs": {"clip": clip_src, "text": neg_text}}
+            pos_src = ["4", 0]
+            if "FluxGuidance" in nodes and not use_fast:
+                wf["12"] = {"class_type": "FluxGuidance", "inputs": {"conditioning": ["4", 0], "guidance": a.guidance}}
+                pos_src = ["12", 0]
+
         wf["7"] = {
             "class_type": "KSampler",
             "inputs": {
@@ -176,7 +247,7 @@ def main() -> int:
                 "latent_image": ["6", 0],
                 "seed": seed,
                 "steps": steps,
-                "cfg": 1.0,
+                "cfg": cfg,
                 "sampler_name": sampler,
                 "scheduler": scheduler,
                 "denoise": 1.0,
@@ -191,7 +262,7 @@ def main() -> int:
                 "inputs": {"image": ["8", 0], "upscale_method": "lanczos", "scale_by": 1.35},
             }
             hires_pos = ["4", 0]
-            if "FluxGuidance" in nodes:
+            if (not is_qwen) and "FluxGuidance" in nodes:
                 wf["24"] = {"class_type": "FluxGuidance", "inputs": {"conditioning": ["4", 0], "guidance": 1.90}}
                 hires_pos = ["24", 0]
             wf["21"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["20", 0], "vae": vae_src}}
@@ -204,10 +275,10 @@ def main() -> int:
                     "latent_image": ["21", 0],
                     "seed": seed + 77,
                     "steps": 14,
-                    "cfg": 1.0,
+                    "cfg": cfg,
                     "sampler_name": "euler",
                     "scheduler": "beta",
-                    "denoise": 0.32,
+                    "denoise": 0.34 if is_qwen else 0.32,
                 },
             }
             wf["23"] = {"class_type": "VAEDecode", "inputs": {"samples": ["22", 0], "vae": vae_src}}
