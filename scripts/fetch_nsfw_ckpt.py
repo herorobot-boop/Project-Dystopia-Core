@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""config/nsfw_model.txt の固定IDから本命NSFW実写Fluxモデル(.safetensors)と補助LoRAを配備する。
-- civitai.red / civitai.com の両ドメインで自動フェイルオーバー
-- バージョン内のファイル一覧から GGUF / NF4 / INT8 を除外し .safetensors のみを厳密選択
-- 万一 version_id に Model ID が入力された場合も該当モデルの対応 .safetensors バージョンを自動解決
+"""本命NSFW実写Flux（Checkpoint/UNET両対応）および Qwen-Image 20B を固定URLから安全調達する。
+- HFミラー優先（/blob/ が混ざっていても自動で /resolve/ へ正規化）
+- ヘッダ解析で Checkpoint / UNET / LoRA を自動判別し、UNETなら diffusion_models/ 配置＋CLIP/T5/VAEを補完
+- Civitai LoRA は Authorization ヘッダ＋非追従リダイレクト＋?fileId= で狙い撃ち
+- --qwen 指定時は Qwen-Image 20B FP8 をオンデマンド取得し、未認識ならComfyUIを再読込
 """
+import argparse
 import json
 import os
 import shutil
 import struct
 import subprocess
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -31,8 +34,9 @@ TARGET_NSFW_LORA = LORA_DIR / "custom_nsfw_flux.safetensors"
 FALLBACK_CKPT = CKPT_DIR / "flux1-dev-fp8.safetensors"
 FALLBACK_URL = "https://huggingface.co/Comfy-Org/flux1-dev/resolve/main/flux1-dev-fp8.safetensors"
 
+DEFAULT_QWEN_UNET = "qwen_image_fp8_e4m3fn.safetensors"
+DEFAULT_QWEN_URL = "https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI/resolve/main/split_files/diffusion_models/qwen_image_fp8_e4m3fn.safetensors"
 CIVITAI_HOSTS = ("https://civitai.red", "https://civitai.com")
-BAD_QUANT_TOKENS = ("gguf", "nf4", "int8", "svdquant", "4bit", ".zip")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -42,12 +46,20 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def read_conf() -> dict[str, str]:
     out = {
-        "version_id": os.environ.get("NSFW_VERSION_ID", "").strip(),
         "hf_url": os.environ.get("NSFW_HF_URL", "").strip(),
+        "hf_url_fallback": "",
+        "version_id": os.environ.get("NSFW_VERSION_ID", "").strip(),
         "realism_lora_version_id": os.environ.get("REALISM_LORA_VERSION_ID", "").strip(),
-        "realism_lora_strength": "0.38",
+        "realism_lora_file_id": os.environ.get("REALISM_LORA_FILE_ID", "").strip(),
+        "realism_lora_strength": "0.30",
         "nsfw_lora_version_id": os.environ.get("NSFW_LORA_VERSION_ID", "").strip(),
+        "nsfw_lora_file_id": os.environ.get("NSFW_LORA_FILE_ID", "").strip(),
         "nsfw_lora_strength": "0.50",
+        "qwen_unet": DEFAULT_QWEN_UNET,
+        "qwen_hf_url": DEFAULT_QWEN_URL,
+        "qwen_lora": "",
+        "qwen_lora_hf_url": "",
+        "qwen_lora_strength": "0.65",
     }
     if CONF_FILE.is_file():
         for line in CONF_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -56,14 +68,24 @@ def read_conf() -> dict[str, str]:
                 continue
             k, v = line.split("=", 1)
             k, v = k.strip(), v.strip()
-            if k in ("realism_lora_strength", "nsfw_lora_strength") and v:
+            if k in ("realism_lora_strength", "nsfw_lora_strength", "qwen_lora_strength") and v:
                 out[k] = v
             elif v and not out.get(k):
+                out[k] = v
+            elif k in ("qwen_unet", "qwen_hf_url") and v:
                 out[k] = v
     return out
 
 
-def inspect_safetensors(path: Path, min_bytes: int = 1_000_000_000) -> str | None:
+def normalize_hf_url(url: str) -> str:
+    u = url.strip()
+    if "huggingface.co/" in u and "/blob/" in u:
+        u = u.replace("/blob/", "/resolve/", 1)
+    return u
+
+
+def inspect_safetensors(path: Path, min_bytes: int = 1_000_000) -> str | None:
+    """先頭ヘッダのみ解析し 'checkpoint' / 'unet' / 'lora' / None(破損・HTML) を返す。"""
     if not path.is_file() or path.stat().st_size < min_bytes:
         return None
     if Path(f"{path}.aria2").exists():
@@ -79,9 +101,12 @@ def inspect_safetensors(path: Path, min_bytes: int = 1_000_000_000) -> str | Non
             meta = json.loads(f.read(hlen).decode("utf-8"))
     except Exception:
         return None
-    keys = [k for k in meta.keys() if k != "__metadata__"]
+
+    keys = [k for k in meta if k != "__metadata__"]
     if not keys:
         return None
+    if any("lora_down" in k or "lora_up" in k or ".lora_A." in k or ".lora_B." in k for k in keys):
+        return "lora"
     has_vae = any(k.startswith("vae.") or ".vae." in k or k.startswith("first_stage_model.") for k in keys)
     has_te = any(
         "text_encoders" in k or "clip_l" in k or "t5xxl" in k or k.startswith("cond_stage_model.")
@@ -104,140 +129,71 @@ def aria2_download(url: str, dest: Path, headers: list[str] | None = None) -> bo
     return subprocess.run(cmd, check=False).returncode == 0
 
 
-def _api_json(path: str, token: str) -> dict | None:
-    headers = {"User-Agent": "Mozilla/5.0"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    for host in CIVITAI_HOSTS:
-        try:
-            req = urllib.request.Request(f"{host}{path}", headers=headers)
-            with urllib.request.urlopen(req, timeout=20) as r:
-                return json.loads(r.read())
-        except Exception:
-            continue
-    return None
+def probe_http(url: str, headers: list[str] | None = None) -> str:
+    cmd = ["curl", "-sL", "-r", "0-0", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "25"]
+    for h in headers or []:
+        cmd.extend(["-H", h])
+    cmd.append(url)
+    return subprocess.run(cmd, capture_output=True, text=True).stdout.strip()[-3:]
 
 
-def _pick_safetensor_file(files: list[dict], is_lora: bool = False) -> tuple[str, str] | None:
-    """(downloadUrl, fileName) を返す。GGUF / NF4 / INT8 は除外する。"""
-    good: list[tuple[int, str, str]] = []
-    for f in files:
-        fname = str(f.get("name") or "")
-        low = fname.lower()
-        if not low.endswith(".safetensors"):
-            continue
-        if any(bad in low for bad in BAD_QUANT_TOKENS):
-            continue
-        dl = str(f.get("downloadUrl") or "")
-        if not dl:
-            continue
-        size_kb = float(f.get("sizeKB") or 0)
-        if not is_lora and size_kb < 5_000_000:
-            continue
-        # FP8 表記または Primary 指定を優先しつつ FP16/BF16 も許可
-        score = 10
-        if "fp8" in low:
-            score += 5
-        if f.get("primary"):
-            score += 3
-        good.append((score, dl, fname))
-    if not good:
+def resolve_civitai_presigned(version_id: str, file_id: str, token: str) -> str | None:
+    vid = "".join(ch for ch in version_id if ch.isdigit())
+    fid = "".join(ch for ch in file_id if ch.isdigit())
+    if not vid:
         return None
-    good.sort(key=lambda x: x[0], reverse=True)
-    return good[0][1], good[0][2]
-
-
-def _resolve_redirect(raw_dl_url: str, token: str) -> str | None:
-    parsed = urllib.parse.urlparse(raw_dl_url)
-    path_q = parsed.path + (f"?{parsed.query}" if parsed.query else "")
     opener = urllib.request.build_opener(_NoRedirect)
+    q = "type=Model&format=SafeTensor"
+    if fid:
+        q += f"&fileId={fid}"
 
     for host in CIVITAI_HOSTS:
-        candidate = f"{host}{path_q}"
-        if token and "token=" not in candidate:
-            sep = "&" if "?" in candidate else "?"
-            candidate = f"{candidate}{sep}token={urllib.parse.quote(token)}"
-        req = urllib.request.Request(candidate, headers={"User-Agent": "Mozilla/5.0"})
-        try:
-            resp = opener.open(req, timeout=25)
-            ctype = resp.headers.get("Content-Type", "")
-            if "text/html" in ctype or "application/json" in ctype:
+        url = f"{host}/api/download/models/{vid}?{q}"
+        hdrs = {"User-Agent": "Mozilla/5.0", "Referer": f"{host}/"}
+        if token:
+            hdrs["Authorization"] = f"Bearer {token}"
+        for try_url in (url, f"{url}&token={urllib.parse.quote(token)}" if token else ""):
+            if not try_url:
                 continue
-            return candidate
-        except urllib.error.HTTPError as e:
-            if e.code in (301, 302, 303, 307, 308):
-                loc = e.headers.get("Location")
-                if loc:
-                    return loc
-            continue
-        except Exception:
-            continue
-    return None
-
-
-def resolve_civitai_asset(raw_id: str, token: str, is_lora: bool = False) -> tuple[str, str] | None:
-    """(署名付き実ダウンロードURL, 識別ラベル) を返す。"""
-    num_id = "".join(ch for ch in raw_id if ch.isdigit())
-    if not num_id:
-        return None
-
-    # 1. 正規の modelVersionId として照会
-    v_data = _api_json(f"/api/v1/model-versions/{num_id}", token)
-    if v_data and v_data.get("files"):
-        picked = _pick_safetensor_file(v_data["files"], is_lora=is_lora)
-        if picked:
-            presigned = _resolve_redirect(picked[0], token)
-            if presigned:
-                return presigned, f"{picked[1]} (v_id={num_id})"
-        print(f"  ⚠ Version ID {num_id} 内に互換 .safetensors が見つかりません（GGUF/INT8のみの可能性があります）")
-
-    # 2. うっかり Model ID が指定されていた場合の自動解決
-    m_data = _api_json(f"/api/v1/models/{num_id}", token)
-    if m_data and m_data.get("modelVersions"):
-        versions = m_data["modelVersions"]
-        # SFW専用表記でないバージョンを優先走査
-        ordered = sorted(
-            versions,
-            key=lambda v: (1 if "sfw" in str(v.get("name", "")).lower() else 0),
-        )
-        for ver in ordered:
-            bmodel = str(ver.get("baseModel") or "")
-            if "Flux" not in bmodel and "flux" not in str(m_data.get("name", "")).lower():
+            req = urllib.request.Request(try_url, headers=hdrs)
+            try:
+                resp = opener.open(req, timeout=25)
+                ctype = resp.headers.get("Content-Type", "")
+                if "text/html" in ctype or "application/json" in ctype:
+                    continue
+                return try_url
+            except urllib.error.HTTPError as e:
+                if e.code in (301, 302, 303, 307, 308):
+                    loc = e.headers.get("Location")
+                    if loc:
+                        return loc
                 continue
-            picked = _pick_safetensor_file(ver.get("files") or [], is_lora=is_lora)
-            if picked:
-                presigned = _resolve_redirect(picked[0], token)
-                if presigned:
-                    vid_resolved = ver.get("id")
-                    print(f"  💡 Model ID {num_id} から互換バージョン version_id={vid_resolved} ({picked[1]}) を自動選択しました")
-                    return presigned, f"{picked[1]} (v_id={vid_resolved})"
-
-    # 3. APIメタデータ非公開時の直接ダウンロードエンドポイント試行
-    direct = _resolve_redirect(f"https://civitai.red/api/download/models/{num_id}?type=Model&format=SafeTensor", token)
-    if direct:
-        return direct, f"civitai_v{num_id}"
-
-    print(f"  ⚠ Civitai ID={num_id} の解決失敗（CIVITAI_API_TOKEN とアカウントのNSFW閲覧設定を確認してください）")
+            except Exception:
+                continue
     return None
 
 
 def ensure_split_components(hf_token: str) -> tuple[str, str, str] | None:
+    """UNET単体Fluxモデル用に clip_l / t5xxl_fp8 / flux_ae を自動確保する。"""
     TE_DIR.mkdir(parents=True, exist_ok=True)
     VAE_DIR.mkdir(parents=True, exist_ok=True)
     hf_hdr = [f"Authorization: Bearer {hf_token}"] if hf_token else []
 
     clip_dest = TE_DIR / "clip_l.safetensors"
     if not clip_dest.is_file() or clip_dest.stat().st_size < 100_000_000:
+        print("  ⬇ UNET補完: clip_l.safetensors")
         if not aria2_download("https://huggingface.co/comfyanonymous/flux_text_encoders/resolve/main/clip_l.safetensors", clip_dest, hf_hdr):
             return None
 
     t5_dest = TE_DIR / "t5xxl_fp8_e4m3fn_scaled.safetensors"
     if not t5_dest.is_file() or t5_dest.stat().st_size < 2_000_000_000:
+        print("  ⬇ UNET補完: t5xxl_fp8_e4m3fn_scaled.safetensors")
         if not aria2_download("https://huggingface.co/comfyanonymous/flux_text_encoders/resolve/main/t5xxl_fp8_e4m3fn_scaled.safetensors", t5_dest, hf_hdr):
             return None
 
     vae_dest = VAE_DIR / "flux_ae.safetensors"
     if not vae_dest.is_file() or vae_dest.stat().st_size < 100_000_000:
+        print("  ⬇ UNET補完: flux_ae.safetensors")
         vae_ok = False
         for v_url in (
             "https://huggingface.co/Comfy-Org/Lumina_Image_2.0_Repackaged/resolve/main/split_files/vae/ae.safetensors",
@@ -253,21 +209,86 @@ def ensure_split_components(hf_token: str) -> tuple[str, str, str] | None:
     return clip_dest.name, t5_dest.name, vae_dest.name
 
 
-def fetch_optional_lora(raw_id: str, strength_str: str, target_path: Path, meta_key: str, civ_token: str) -> dict:
-    if not raw_id:
+def fetch_optional_lora(vid: str, fid: str, strength_str: str, dest: Path, key: str, civ_token: str) -> dict:
+    if not vid:
         return {}
     try:
-        strength = float(strength_str)
+        st = float(strength_str)
     except ValueError:
-        strength = 0.40
-    if inspect_safetensors(target_path, min_bytes=4_000_000) is not None:
-        return {meta_key: target_path.name, f"{meta_key}_strength": strength}
-    resolved = resolve_civitai_asset(raw_id, civ_token, is_lora=True)
-    if resolved and aria2_download(resolved[0], target_path) and inspect_safetensors(target_path, min_bytes=4_000_000):
-        print(f"  ✅ 追加LoRA配備完了: {resolved[1]} -> {target_path.name}")
-        return {meta_key: target_path.name, f"{meta_key}_strength": strength}
-    target_path.unlink(missing_ok=True)
+        st = 0.30
+    if inspect_safetensors(dest, min_bytes=4_000_000) == "lora":
+        print(f"  skip 追加LoRA配置済: {dest.name}")
+        return {key: dest.name, f"{key}_strength": st}
+
+    presigned = resolve_civitai_presigned(vid, fid, civ_token)
+    if not presigned:
+        print(f"  ⚠ 追加LoRA解決失敗 (vid={vid}, fid={fid}) → 続行")
+        return {}
+    tmp = dest.with_suffix(".part")
+    print(f"  ⬇ 追加LoRA取得中: {dest.name} (vid={vid}, fid={fid})")
+    if aria2_download(presigned, tmp) and inspect_safetensors(tmp, min_bytes=4_000_000) == "lora":
+        shutil.move(str(tmp), str(dest))
+        print(f"  ✅ 追加LoRA配備完了: {dest.name} (strength={st})")
+        return {key: dest.name, f"{key}_strength": st}
+    tmp.unlink(missing_ok=True)
+    print(f"  ⚠ 追加LoRA取得/検証失敗 ({dest.name}) → 続行")
     return {}
+
+
+def ensure_qwen_engine(conf: dict[str, str], hf_token: str) -> int:
+    """Qwen-Image 20B FP8 UNET と任意LoRAをオンデマンド取得し、未認識ならComfyUIを再読込する。"""
+    UNET_DIR.mkdir(parents=True, exist_ok=True)
+    LORA_DIR.mkdir(parents=True, exist_ok=True)
+    hf_hdr = [f"Authorization: Bearer {hf_token}"] if hf_token else []
+
+    unet_name = conf.get("qwen_unet") or DEFAULT_QWEN_UNET
+    unet_url = normalize_hf_url(conf.get("qwen_hf_url") or DEFAULT_QWEN_URL)
+    dest = UNET_DIR / unet_name
+    downloaded = False
+
+    if inspect_safetensors(dest, min_bytes=5_000_000_000) in ("unet", "checkpoint"):
+        print(f"  skip Qwen-Image UNET配置済: {unet_name}")
+    else:
+        code = probe_http(unet_url, hf_hdr)
+        if code not in ("200", "206"):
+            print(f"❌ Qwen-Image URL応答異常 ({code}): {unet_url}")
+            return 1
+        print(f"📦 [オンデマンド] Qwen-Image 20B FP8 を取得中: {unet_name}")
+        tmp = dest.with_suffix(".part")
+        if not aria2_download(unet_url, tmp, hf_hdr) or inspect_safetensors(tmp, min_bytes=5_000_000_000) is None:
+            tmp.unlink(missing_ok=True)
+            print("❌ Qwen-Image 20B の取得または検証に失敗しました")
+            return 1
+        shutil.move(str(tmp), str(dest))
+        downloaded = True
+        print(f"✅ Qwen-Image 20B 配備完了: {unet_name}")
+
+    qlora_name = conf.get("qwen_lora", "").strip()
+    qlora_url = normalize_hf_url(conf.get("qwen_lora_hf_url", ""))
+    if qlora_name and qlora_url:
+        ldest = LORA_DIR / qlora_name
+        if inspect_safetensors(ldest, min_bytes=4_000_000) != "lora":
+            tmp = ldest.with_suffix(".part")
+            if aria2_download(qlora_url, tmp, hf_hdr) and inspect_safetensors(tmp, min_bytes=4_000_000) == "lora":
+                shutil.move(str(tmp), str(ldest))
+                downloaded = True
+                print(f"✅ Qwen-Image LoRA配備完了: {qlora_name}")
+            else:
+                tmp.unlink(missing_ok=True)
+
+    # ComfyUIが稼働中かつ新モデル未認識なら再読込
+    if downloaded:
+        url_file = Path("/workspace/.comfy_url")
+        comfy_url = url_file.read_text(errors="ignore").strip() if url_file.is_file() else "http://127.0.0.1:18188"
+        try:
+            with urllib.request.urlopen(f"{comfy_url}/object_info/UNETLoader", timeout=10) as r:
+                opts = json.loads(r.read())["UNETLoader"]["input"]["required"]["unet_name"][0]
+            if unet_name not in opts:
+                print("🔄 追加した Qwen-Image をComfyUIに認識させるため再読込します...")
+                subprocess.run(["bash", str(ROOT / "scripts" / "boot_omega.sh"), "--reload-only"], check=False)
+        except Exception:
+            pass
+    return 0
 
 
 def save_meta(info: dict) -> None:
@@ -276,89 +297,107 @@ def save_meta(info: dict) -> None:
 
 
 def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--qwen", action="store_true", help="Qwen-Image 20B FP8 をオンデマンド確保する")
+    a = ap.parse_args()
+
     CKPT_DIR.mkdir(parents=True, exist_ok=True)
     UNET_DIR.mkdir(parents=True, exist_ok=True)
     LORA_DIR.mkdir(parents=True, exist_ok=True)
-    civ_token = os.environ.get("CIVITAI_API_TOKEN", "").strip()
+
+    civ_token = (os.environ.get("CIVITAI_API_TOKEN") or os.environ.get("CIVITAI_TOKEN") or "").strip()
     hf_token = os.environ.get("HF_TOKEN", "").strip()
+    hf_hdr = [f"Authorization: Bearer {hf_token}"] if hf_token else []
     conf = read_conf()
+
+    if a.qwen:
+        return ensure_qwen_engine(conf, hf_token)
 
     lora_meta: dict = {}
     lora_meta.update(fetch_optional_lora(
-        conf.get("realism_lora_version_id", ""), conf.get("realism_lora_strength", "0.38"),
-        TARGET_REALISM_LORA, "realism_lora", civ_token,
+        conf.get("realism_lora_version_id", ""), conf.get("realism_lora_file_id", ""),
+        conf.get("realism_lora_strength", "0.30"), TARGET_REALISM_LORA, "realism_lora", civ_token,
     ))
     lora_meta.update(fetch_optional_lora(
-        conf.get("nsfw_lora_version_id", ""), conf.get("nsfw_lora_strength", "0.50"),
-        TARGET_NSFW_LORA, "nsfw_lora", civ_token,
+        conf.get("nsfw_lora_version_id", ""), conf.get("nsfw_lora_file_id", ""),
+        conf.get("nsfw_lora_strength", "0.50"), TARGET_NSFW_LORA, "nsfw_lora", civ_token,
     ))
 
-    vid = conf.get("version_id", "")
-    hf_url = conf.get("hf_url", "")
-
-    if vid or hf_url:
-        if inspect_safetensors(TARGET_CKPT) == "checkpoint":
-            save_meta({"mode": "checkpoint", "ckpt_name": TARGET_CKPT.name, "is_nsfw_finetune": True, **lora_meta})
-            print(f"  skip 本命NSFWモデル配置済: {TARGET_CKPT.name}")
+    # 既存チェック（本命モデルが既に配備済みならスキップ）
+    if inspect_safetensors(TARGET_CKPT, min_bytes=5_000_000_000) == "checkpoint":
+        save_meta({"mode": "checkpoint", "base_engine": "flux", "ckpt_name": TARGET_CKPT.name, "is_nsfw_finetune": True, **lora_meta})
+        print(f"  skip 本命NSFW Checkpoint配置済: {TARGET_CKPT.name}")
+        return 0
+    if inspect_safetensors(TARGET_UNET, min_bytes=5_000_000_000) == "unet":
+        parts = ensure_split_components(hf_token)
+        if parts:
+            save_meta({
+                "mode": "unet", "base_engine": "flux", "unet_name": TARGET_UNET.name,
+                "clip_l": parts[0], "t5": parts[1], "vae": parts[2],
+                "is_nsfw_finetune": True, **lora_meta,
+            })
+            print(f"  skip 本命NSFW UNET配置済: {TARGET_UNET.name}")
             return 0
-        if inspect_safetensors(TARGET_UNET) == "unet":
+
+    # HFミラー優先 → 予備HFミラー → Civitai固定ID の順で試行
+    candidates: list[tuple[str, str, list[str]]] = []
+    for k in ("hf_url", "hf_url_fallback"):
+        u = normalize_hf_url(conf.get(k, ""))
+        if u:
+            candidates.append((u.rsplit("/", 1)[-1], u, hf_hdr))
+    if conf.get("version_id"):
+        c_url = resolve_civitai_presigned(conf["version_id"], "", civ_token)
+        if c_url:
+            candidates.append((f"civitai_v{conf['version_id']}", c_url, []))
+
+    tmp_dest = CKPT_DIR / "_downloading_nsfw_flux.part"
+    for label, url, hdrs in candidates:
+        code = probe_http(url, hdrs)
+        if code not in ("200", "206"):
+            print(f"  ✗ HTTP {code} スキップ: {label}")
+            continue
+        print(f"  ⬇ 本命モデル取得中: {label}")
+        tmp_dest.unlink(missing_ok=True)
+        if not aria2_download(url, tmp_dest, hdrs):
+            tmp_dest.unlink(missing_ok=True)
+            continue
+        kind = inspect_safetensors(tmp_dest, min_bytes=5_000_000_000)
+        if kind == "checkpoint":
+            shutil.move(str(tmp_dest), str(TARGET_CKPT))
+            save_meta({
+                "mode": "checkpoint", "base_engine": "flux",
+                "ckpt_name": TARGET_CKPT.name, "source": label,
+                "is_nsfw_finetune": True, **lora_meta,
+            })
+            print(f"✅ 本命NSFW Checkpoint配備完了: {label}")
+            return 0
+        if kind == "unet":
+            print(f"  📦 UNET単体形式(12GB級)を検出: {label} → CLIP/T5/VAEを自動補完します")
             parts = ensure_split_components(hf_token)
             if parts:
+                shutil.move(str(tmp_dest), str(TARGET_UNET))
                 save_meta({
-                    "mode": "unet", "unet_name": TARGET_UNET.name,
+                    "mode": "unet", "base_engine": "flux",
+                    "unet_name": TARGET_UNET.name, "source": label,
                     "clip_l": parts[0], "t5": parts[1], "vae": parts[2],
                     "is_nsfw_finetune": True, **lora_meta,
                 })
-                print(f"  skip 本命NSFW UNET配置済: {TARGET_UNET.name}")
+                print(f"✅ 本命NSFW UNET＋分割エンコーダ配備完了: {label}")
                 return 0
-
-        dl_url = None
-        dl_headers: list[str] = []
-        label = ""
-        if vid:
-            print(f"⬇ Civitai指定ID ({vid}) から本命NSFW実写モデル(.safetensors)を解決中...")
-            resolved = resolve_civitai_asset(vid, civ_token, is_lora=False)
-            if resolved:
-                dl_url, label = resolved
-        elif hf_url:
-            print("⬇ 固定HF URL から本命NSFW実写モデルを取得中...")
-            dl_url = hf_url
-            if hf_token:
-                dl_headers = [f"Authorization: Bearer {hf_token}"]
-            label = hf_url.rsplit("/", 1)[-1]
-
-        tmp_dest = CKPT_DIR / "_downloading_fixed_flux.safetensors"
-        if dl_url and aria2_download(dl_url, tmp_dest, dl_headers):
-            kind = inspect_safetensors(tmp_dest)
-            if kind == "checkpoint":
-                shutil.move(str(tmp_dest), str(TARGET_CKPT))
-                save_meta({"mode": "checkpoint", "ckpt_name": TARGET_CKPT.name, "is_nsfw_finetune": True, "source": label, **lora_meta})
-                print(f"✅ 本命NSFW Checkpoint配備完了: {label}")
-                return 0
-            if kind == "unet":
-                print(f"  📦 UNET単体形式を検出 ({label})。対応するCLIP/T5/VAEを自動補完中...")
-                parts = ensure_split_components(hf_token)
-                if parts:
-                    shutil.move(str(tmp_dest), str(TARGET_UNET))
-                    save_meta({
-                        "mode": "unet", "unet_name": TARGET_UNET.name,
-                        "clip_l": parts[0], "t5": parts[1], "vae": parts[2],
-                        "is_nsfw_finetune": True, "source": label, **lora_meta,
-                    })
-                    print(f"✅ 本命NSFW UNET＋分割エンコーダ配備完了: {label}")
-                    return 0
+        print(f"  ✗ ヘッダ不正(kind={kind}) スキップ: {label}")
         tmp_dest.unlink(missing_ok=True)
-        print("⚠ 指定された本命モデルの取得に失敗したため、flux1-dev-fp8 にフォールバックします")
-    else:
-        print("💡 config/nsfw_model.txt が空欄のため素の flux1-dev-fp8 を配備します（本命化は version_id= を記入）")
 
-    if inspect_safetensors(FALLBACK_CKPT) != "checkpoint":
-        hf_hdr = [f"Authorization: Bearer {hf_token}"] if hf_token else []
-        if not aria2_download(FALLBACK_URL, FALLBACK_CKPT, hf_hdr) or inspect_safetensors(FALLBACK_CKPT) != "checkpoint":
-            print("❌ フォールバック flux1-dev-fp8 の取得に失敗しました")
+    # 最終フォールバック: 公開 flux1-dev-fp8
+    print("⚠ 本命モデルが取得できなかったため flux1-dev-fp8 へフォールバックします")
+    if inspect_safetensors(FALLBACK_CKPT, min_bytes=5_000_000_000) != "checkpoint":
+        if not aria2_download(FALLBACK_URL, FALLBACK_CKPT, hf_hdr) or inspect_safetensors(FALLBACK_CKPT, min_bytes=5_000_000_000) != "checkpoint":
+            print("❌ 土台Fluxモデルを確保できませんでした")
             return 1
-    save_meta({"mode": "checkpoint", "ckpt_name": FALLBACK_CKPT.name, "is_nsfw_finetune": False, **lora_meta})
-    print(f"  OK 配備完了: {FALLBACK_CKPT.name}")
+    save_meta({
+        "mode": "checkpoint", "base_engine": "flux",
+        "ckpt_name": FALLBACK_CKPT.name, "is_nsfw_finetune": False, **lora_meta,
+    })
+    print(f"  OK フォールバック配備完了: {FALLBACK_CKPT.name}")
     return 0
 
 
