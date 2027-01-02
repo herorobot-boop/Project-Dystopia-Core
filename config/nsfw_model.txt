@@ -1,9 +1,13 @@
-# 本命NSFW実写Fluxモデル固定設定（曖昧検索は行いません）
-# CivitaiのFP8版モデルページの modelVersionId（数字のみ）を記入してください。
-# 空欄の場合はフォールバックとして公開URLの flux1-dev-fp8 を取得します。
+# 本命NSFW実写Fluxモデル固定設定（曖昧なキーワード検索は行いません）
+# https://civitai.red/models/847101 (Fluxed Up) 等で FP8 または FP16 の .safetensors タブを選び、
+# URLの ?modelVersionId=数字 （またはDLリンク末尾の数字）を記入してください。
 version_id=
 hf_url=
 
-# 任意: 実写肌理・素人スナップ感強化などの追加LoRA（Civitai modelVersionId）
+# スナップ質感・脱AIボケ用LoRA（推奨: Amateur Photography [652699] 強度0.38 / Boreal-FD [639937] 強度0.30）
 realism_lora_version_id=
-realism_lora_strength=0.40
+realism_lora_strength=0.38
+
+# 任意: 行為・結合部補強用の追加NSFW LoRA（必要な場合のみ記入）
+nsfw_lora_version_id=
+nsfw_lora_strength=0.50
