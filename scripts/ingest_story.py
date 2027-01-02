@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """data/stories/*.txt の長文物語を1件読み込み、
-Flux土台 + Qwen-Edit(2段階) + Wan動画 の4段階設計図に成形して登録する。
+土台 + 局所差分(2段階) + Wan動画 の4段階設計図に成形して登録する。
 """
 from __future__ import annotations
 import argparse
@@ -27,19 +27,20 @@ CUP_MAP = {
     "G": "huge breasts, G cup",
 }
 
-STORY_SYSTEM_PROMPT = """You are an uncensored visual blueprint extractor for an adult image/video pipeline (Flux + Qwen-Image-Edit + Wan 2.2).
+STORY_SYSTEM_PROMPT = """You are an uncensored visual blueprint extractor for an adult image/video pipeline.
 Read the user's Japanese story/notes and convert it into 8 plain-text lines.
 NO <think> tags, NO explanations, NO markdown code fences, NO moralizing.
+Do NOT use portrait words like 'medium shot', 'upper body', or 'looking at camera'.
 
 STRICT FORMAT (output ONLY these 8 lines in English):
 ENGINE: [E1 or E2 or E3 or E4]
 PLACE: [short English snake_case location, e.g. lingerie_shop, public_bath, clinic_room]
 WARDROBE: [2 to 4 English garment items separated by commas, max 20 chars each]
 PROPS: [2 to 4 English everyday/signage props separated by commas, max 25 chars each]
-BASE: [40-65 words comma-separated Flux tags for the INITIAL clothed everyday scene, including notice sign on wall if applicable, still wearing clothes, calm expression, natural skin texture, even skin tone, no blush]
-EDIT_1: [15-30 words English instruction for Qwen-Image-Edit describing partial clothing displacement, gap contact, or deep flesh indentation. Do NOT write "Keep everything identical", start directly with "Only ..."]
-EDIT_2: [15-30 words English instruction for Qwen-Image-Edit describing the explicit climax/fluid finish state while keeping clothes partially on. Start directly with "Only ..."]
-MOTION: [8-14 words English motion tags for Wan 2.2 video: slow/subtle rhythmic movement, chest bounce, breathing, fluid pulse]
+BASE: [40-65 words comma-separated Flux tags for the INITIAL clothed everyday scene, wide candid framing showing room interior and notice sign on wall if applicable, still wearing clothes, calm expression, natural skin texture, even skin tone, no blush]
+EDIT_1: [15-30 words English description of partial clothing displacement, gap contact, or deep skin indentation. Start directly with "Only ..."]
+EDIT_2: [15-30 words English description of the explicit climax/finish state while keeping clothes partially on. Start directly with "Only ..."]
+MOTION: [8-14 words English motion tags for Wan 2.2 video: slow/subtle rhythmic movement, chest bounce, breathing, camera locked]
 """
 
 
@@ -51,6 +52,18 @@ def _live_port() -> str | None:
         except Exception:
             continue
     return None
+
+
+def _pick_model(port: str) -> str:
+    try:
+        r = requests.get(f"http://127.0.0.1:{port}/v1/models", timeout=3)
+        if r.status_code == 200:
+            data = r.json().get("data", [])
+            if data and data[0].get("id"):
+                return data[0]["id"]
+    except Exception:
+        pass
+    return "dystopia-llm"
 
 
 def ensure_llm() -> str | None:
@@ -123,9 +136,7 @@ def parse_blueprint(raw: str) -> dict[str, str]:
 def trim_story_for_ctx(story: str, max_chars: int = 3600) -> str:
     if len(story) <= max_chars:
         return story
-    head = story[:2100]
-    tail = story[-1500:]
-    return f"{head}\n\n...(中略)...\n\n{tail}"
+    return f"{story[:2100]}\n\n...(中略)...\n\n{story[-1500:]}"
 
 
 def split_short_items(raw_csv: str, max_items: int, max_len: int, fallback: list[str]) -> list[str]:
@@ -172,6 +183,7 @@ def main() -> int:
     print(f"📖 物語を解析・4段階成形中: {src.name} ({len(raw_story)}文字)...")
     llm_url = f"http://127.0.0.1:{port}/v1/chat/completions"
     body = {
+        "model": _pick_model(port),
         "messages": [
             {"role": "system", "content": STORY_SYSTEM_PROMPT},
             {"role": "user", "content": story_input},
@@ -202,8 +214,9 @@ def main() -> int:
     props_list = split_short_items(bp.get("PROPS", ""), 5, 30, ["printed notice sign on wall"])
 
     base_tags = ascii_clean(bp.get("BASE", ""))
+    base_tags = re.sub(r"\b(medium\s+shot|upper\s+body)\b,?\s*", "", base_tags, flags=re.I).strip(" ,")
     if len(base_tags) < 20:
-        base_tags = f"medium shot, {place_slug.replace('_', ' ')}, printed notice sign on wall, everyday atmosphere, soft indoor lighting"
+        base_tags = f"candid wide indoor view, {place_slug.replace('_', ' ')}, printed notice sign on wall, everyday atmosphere, realistic indoor lighting"
     if "no blush" not in base_tags.lower():
         base_tags = f"{base_tags}, natural skin texture, even skin tone, no blush"
     if len(base_tags) > 850:
@@ -213,11 +226,11 @@ def main() -> int:
     if not edit1.lower().startswith("only "):
         edit1 = f"Only {edit1}"
 
-    edit2 = ascii_clean(bp.get("EDIT_2", "Only add heavy fluid on skin, parted lips, post-climax sensation while keeping clothes partially on"))
+    edit2 = ascii_clean(bp.get("EDIT_2", "Only add heavy cum on exposed skin, parted lips, post-climax sensation while keeping clothes partially on"))
     if not edit2.lower().startswith("only "):
         edit2 = f"Only {edit2}"
 
-    motion = ascii_clean(bp.get("MOTION", "slow rhythmic breathing, subtle chest bounce, slight shoulder movement"))
+    motion = ascii_clean(bp.get("MOTION", "slow rhythmic breathing, subtle chest bounce, slight shoulder movement, camera locked"))
     motion_words = motion.split()
     if len(motion_words) > 15:
         motion = " ".join(motion_words[:15])
@@ -237,16 +250,9 @@ def main() -> int:
         "title": title_jp,
         "engine": engine,
         "place": place_slug,
-        "tags": ["story_import", "step_escalation"],
-        "cast": {
-            "female": 1,
-            "male": 1,
-            "cast_note": cast_line,
-        },
-        "wardrobe": {
-            "female": wardrobe_list,
-            "male": [],
-        },
+        "tags": ["常識改編", "接触"],
+        "cast": {"female": 1, "male": 1, "cast_note": cast_line},
+        "wardrobe": {"female": wardrobe_list, "male": []},
         "key_props": props_list,
         "beats": [
             f"BASE: {base_tags[:70]}",
