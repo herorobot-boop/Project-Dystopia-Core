@@ -3,28 +3,28 @@ title: 仮タイトル
 engine: E2
 place: 仮の場所
 tags:
-  - custom_scene
+- custom_scene
 cast:
   female: 1
   male: 1
   cast_note: ""
 wardrobe:
   female:
-    - fitted top
-    - skirt
+- fitted top
+- skirt
   male: []
 key_props:
-  - printed notice sign on wall
+- printed notice sign on wall
 beats:
-  - initial everyday scene
-  - close approach
-  - partial adjustment
-  - final sequence
+- initial everyday scene
+- close approach
+- partial adjustment
+- final sequence
 verdicts:
   V1: 段階進行
   V3: 観察
-prompt_seed: "medium shot, indoor everyday setting, printed notice sign on wall, calm atmosphere, natural skin texture, even skin tone, no blush"
+prompt_seed: "candid indoor everyday setting, printed notice sign on wall, calm atmosphere, natural skin texture, even skin tone, no blush"
 ng:
-  - blush
-  - mannequin
+- blush
+- mannequin
 notes: ""
