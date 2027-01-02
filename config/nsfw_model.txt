@@ -1,13 +1,12 @@
-# 本命NSFW実写Fluxモデル固定設定（曖昧なキーワード検索は行いません）
-# https://civitai.red/models/847101 (Fluxed Up) 等で FP8 または FP16 の .safetensors タブを選び、
-# URLの ?modelVersionId=数字 （またはDLリンク末尾の数字）を記入してください。
+# 本命NSFW実写Fluxモデル固定設定（HFミラー優先・Civitai課金ゲート回避）
 version_id=
-hf_url=
+hf_url=https://huggingface.co/EllaPriest45/Flux1D_Checkpoints/resolve/main/Fluxed%20Up%20v9.0%20FP8%20-%20FluxD.safetensors
 
-# スナップ質感・脱AIボケ用LoRA（推奨: Amateur Photography [652699] 強度0.38 / Boreal-FD [639937] 強度0.30）
-realism_lora_version_id=
+# スナップ質感・脱AIボケ用LoRA（v6: modelVersionId=993999, fileId=899846）
+realism_lora_version_id=993999
+realism_lora_file_id=899846
 realism_lora_strength=0.38
 
-# 任意: 行為・結合部補強用の追加NSFW LoRA（必要な場合のみ記入）
+# 任意: 行為・結合部補強用の追加NSFW LoRA
 nsfw_lora_version_id=
 nsfw_lora_strength=0.50
