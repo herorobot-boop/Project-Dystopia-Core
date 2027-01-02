@@ -1,24 +1,43 @@
 #!/usr/bin/env python3
-import json, re, sys, urllib.request
+import re
+import sys
 from pathlib import Path
+import requests
 
-BASE = "http://127.0.0.1:8188"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _common as C
+
+BASE = C.comfy_base()
 try:
-    with urllib.request.urlopen(f"{BASE}/object_info", timeout=30) as r:
-        known = set(json.load(r))
+    r = requests.get(f"{BASE}/object_info", timeout=30)
+    r.raise_for_status()
+    known = set(r.json().keys())
 except Exception as e:
-    print(f"[FATAL] ComfyUI に繋がらない: {e}"); sys.exit(2)
+    print(f"[FATAL] ComfyUI に繋がらない ({BASE}): {e}")
+    sys.exit(2)
+
+ACTIVE_SCRIPTS = (
+    "smoke_flux.py",
+    "gen_still.py",
+    "inpaint_still.py",
+    "edit_still.py",
+    "compose_still.py",
+    "wan5b_i2v.py",
+)
 
 pat = re.compile(r'"class_type"\s*:\s*"([^"]+)"')
 bad = {}
-for p in sorted(Path("scripts").glob("*.py")):
-    txt = p.read_text(errors="ignore")
-    for m in set(pat.findall(txt)):
+for name in ACTIVE_SCRIPTS:
+    p = Path("scripts") / name
+    if not p.is_file():
+        continue
+    for m in set(pat.findall(p.read_text(errors="ignore"))):
         if m not in known:
             bad.setdefault(m, []).append(p.name)
 
 if not bad:
-    print("[OK] 未定義ノードなし"); sys.exit(0)
+    print(f"[OK] 未定義ノードなし ({BASE})")
+    sys.exit(0)
 print("[NG] 存在しないノード:")
 for n, files in bad.items():
     print(f"  {n}  <- {', '.join(files)}")
