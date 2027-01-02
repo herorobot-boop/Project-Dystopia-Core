@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Wan2.2 TI2V-5B 微動動画。既定は素の5B 25step。--fast でTurbo下書き。"""
+"""Wan2.2 TI2V-5B 微動動画。元画像の縦横比(横長wide/縦長/正方形)を自動維持して動画化する。"""
 import argparse
+import math
 import subprocess
 import sys
 import time
 from pathlib import Path
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _common as C
 
-SIZES = {480: (480, 832), 576: (576, 1024), 720: (704, 1280)}
+PIXEL_BUDGET = {480: 410_000, 576: 590_000, 720: 900_000}
 SEL = C.ROOT / "out" / "selected"
+VID_EXTS = (".mp4", ".webm", ".gif")
 
 
 def resolve_img(arg: str) -> Path | None:
@@ -18,6 +21,25 @@ def resolve_img(arg: str) -> Path | None:
         if p.is_file():
             return p
     return None
+
+
+def calc_video_dims(img_path: Path, tier: int) -> tuple[int, int]:
+    budget = PIXEL_BUDGET[tier]
+    with Image.open(img_path) as im:
+        iw, ih = im.size
+    scale = math.sqrt(budget / max(1, iw * ih))
+    w = max(320, int(round((iw * scale) / 32.0)) * 32)
+    h = max(320, int(round((ih * scale) / 32.0)) * 32)
+    return w, h
+
+
+def collect_videos(outputs: dict) -> list[str]:
+    found: list[str] = []
+    for key in ("gifs", "videos", "images"):
+        for fn in C.collect(outputs, key):
+            if fn.lower().endswith(VID_EXTS) and fn not in found:
+                found.append(fn)
+    return found
 
 
 def main() -> int:
@@ -37,7 +59,7 @@ def main() -> int:
         print("画像が無い:", a.image)
         return 1
 
-    W, H = SIZES[a.size]
+    W, H = calc_video_dims(src, a.size)
     if a.fast:
         turbo = Path("/workspace/ComfyUI/models/diffusion_models/Wan2_2-TI2V-5B-Turbo_fp16.safetensors")
         if turbo.exists():
@@ -126,7 +148,10 @@ def main() -> int:
     if err:
         print("失敗:", err)
         return 1
-    moved = C.stash(C.collect(out, "gifs"))
+    moved = C.stash(collect_videos(out))
+    if not moved:
+        print("失敗: 動画ファイルが回収できませんでした")
+        return 1
     print("生成:", moved)
     for _v in moved:
         subprocess.run(
