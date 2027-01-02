@@ -26,7 +26,7 @@ if [ -d "$ROOT/.git" ]; then
 elif [ ! -d "$ROOT" ]; then
   git clone https://github.com/herorobot-boop/Project-Dystopia-Core.git "$ROOT"
 fi
-cd "$ROOT" 2>/dev/null || { echo "❌ $ROOT が無い"; exit 1; }
+cd "$ROOT" 2>/dev/null \vert{}\vert{} { echo "❌ $ROOT が無い"; exit 1; }
 
 resolve_py() {
   local cand
@@ -43,10 +43,10 @@ resolve_py() {
 
 PY=$(resolve_py)
 SYS_PY=/usr/local/bin/python3
-[ -x "$SYS_PY" ] || SYS_PY=$(command -v python3)
+[ -x "$SYS_PY" ] \vert{}\vert{} SYS_PY=$(command -v python3)
 echo "🐍 使用Python: $PY"
 
-mkdir -p out/raw out/ref data/stories dist/presets
+mkdir -p out/raw out/selected out/rejected out/ref data/stories dist/presets
 
 for p in "$PY" "$SYS_PY"; do
   if [ -x "$p" ] && ! "$p" -c "import yaml, requests, PIL" 2>/dev/null; then
@@ -55,23 +55,19 @@ for p in "$PY" "$SYS_PY"; do
   fi
 done
 
-echo "=== 1/5 台帳 → YAML ==="
-if [ -f data/catalog.tsv ]; then
-  "$PY" scripts/import_tsv.py data/catalog.tsv || echo "  新規取り込みなし（既存YAMLで続行）"
-fi
-echo "=== 2/5 検品 ==="
+echo "=== 1/4 検品 ==="
 "$PY" scripts/validate.py || { echo "❌ 検品NG"; exit 1; }
-echo "=== 3/5 ブロック生成 ==="
+echo "=== 2/4 ブロック生成 ==="
 "$PY" scripts/build.py || exit 1
 n=$(find dist/blocks -name '*.md' 2>/dev/null | wc -l)
 [ "$n" -ge 1 ] || { echo "❌ 0件"; exit 1; }
 echo "  ${n} 件"
-echo "=== 4/5 コア資材・最速起動（Stage 1: 静止画＋高速編集） ==="
+echo "=== 3/4 コア資材・最速起動（Stage 1: 静止画＋高速編集） ==="
 bash scripts/provision.sh core || exit 2
 bash scripts/boot_omega.sh || exit 3
-echo "=== 5/5 監査 ==="
+echo "=== 4/4 監査 ==="
 bash scripts/audit_all.sh || echo "⚠ 監査完了（オンデマンド未取得分の警告は動作に影響ありません）"
 
 echo
-echo "✅ 最速コア開通が完了しました！（日本語LLMと動画モデルはメニュー選択時に自動取得されます）"
+echo "✅ 最速コア開通が完了しました！（日本語LLMと動画モデルは必要時に自動取得されます）"
 echo "▶ bash menu.sh   ← これを打てばメニューが出ます"
