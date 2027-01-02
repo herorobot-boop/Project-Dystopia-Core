@@ -1,0 +1,9 @@
+# 本命NSFW実写Fluxモデル固定設定（曖昧検索は行いません）
+# CivitaiのFP8版モデルページの modelVersionId（数字のみ）を記入してください。
+# 空欄の場合はフォールバックとして公開URLの flux1-dev-fp8 を取得します。
+version_id=
+hf_url=
+
+# 任意: 実写肌理・素人スナップ感強化などの追加LoRA（Civitai modelVersionId）
+realism_lora_version_id=
+realism_lora_strength=0.40
