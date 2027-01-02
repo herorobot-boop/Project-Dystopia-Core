@@ -29,15 +29,55 @@ TAG_ALIAS = {
     "接触": "contact",
     "密着": "contact",
     "挿入": "contact",
+    "結合": "contact",
     "穴": "hole",
     "切れ込み": "hole",
     "隙間": "hole",
     "しゃがみ": "squat",
     "常識改編": "public",
     "多人数": "public",
+    "密室": "private locked room",
+    "立ち": "standing",
+    "座位": "sitting",
+    "寝そべり": "lying down",
+    "四つん這い": "on all fours",
+    "壁際": "against wall",
+    "背後": "from behind",
+    "試着": "fitting",
+    "採寸": "body measurement",
+    "触診": "medical examination",
 }
 
-# 汎用タグ(public/常識改編)に個別フェチアングルが潰されないよう優先順を固定
+PLACE_JA_FALLBACK = (
+    ("男子トイレ", "station building men's public restroom with urinals"),
+    ("menstoi", "station building men's public restroom with urinals"),
+    ("更衣室", "sports gym open locker room without partitions"),
+    ("kaikin", "sports gym open locker room without partitions"),
+    ("採寸", "department store event fitting space"),
+    ("催事", "department store event fitting space"),
+    ("sokutei", "department store event fitting space"),
+    ("ランジェリー", "bright lingerie shop interior with display racks"),
+    ("銭湯", "public bathhouse changing and washing area"),
+    ("温泉", "traditional hot spring inn room"),
+    ("マッサージ", "massage parlor treatment room"),
+    ("エステ", "beauty salon oil treatment room"),
+    ("ジム", "fitness gym floor with mirrors"),
+    ("病院", "medical clinic examination room"),
+    ("検診", "medical clinic examination room"),
+    ("触診", "medical clinic examination room"),
+    ("美容室", "hair salon shampoo station"),
+    ("エレベーター", "elevator cabin interior"),
+    ("図書館", "quiet library book stacks"),
+    ("ネットカフェ", "internet cafe private booth"),
+    ("カフェ", "modern cafe counter and seating"),
+    ("部室", "school clubroom interior"),
+    ("こたつ", "home improvement store kotatsu display area"),
+    ("トイレ", "public restroom interior"),
+    ("オフィス", "office room interior"),
+    ("電車", "commuter train cabin"),
+)
+
+IGNORE_PLACEHOLDERS = {"", "sample_place", "sample place", "仮の場所", "custom_scene"}
 CAMERA_PRIORITY = ("hole", "contact", "paizuri", "squat", "public")
 
 PORTRAIT_TRAP_RE = re.compile(
@@ -73,6 +113,23 @@ def tags_to_english(items) -> list[str]:
         if mapped and mapped.isascii() and mapped not in out:
             out.append(mapped)
     return out
+
+
+def place_to_english(record: dict) -> str:
+    """place_en -> 英字place -> 日本語キーワード辞書の順で場所英語名を解決する。"""
+    explicit = str(record.get("place_en") or "").strip()
+    if explicit and explicit.lower() not in IGNORE_PLACEHOLDERS and explicit.isascii():
+        return explicit.replace("_", " ")
+
+    place = str(record.get("place") or "").strip()
+    if place and place.lower() not in IGNORE_PLACEHOLDERS and place.isascii():
+        return place.replace("_", " ")
+
+    haystack = f"{place} {record.get('id', '')} {record.get('title', '')}".lower()
+    for key, eng in PLACE_JA_FALLBACK:
+        if key.lower() in haystack:
+            return eng
+    return ""
 
 
 def pick_camera_rule(raw_tags: list, camera_rules: dict) -> str:
@@ -132,9 +189,9 @@ def compose(record: dict, style: dict, camera_rules: dict, cast_conf: dict):
     if camera:
         parts.append(camera)
 
-    place = str(record.get("place") or "").strip()
-    if place.isascii():
-        parts.append(place.replace("_", " "))
+    place_en = place_to_english(record)
+    if place_en:
+        parts.append(place_en)
 
     cast = record.get("cast") or {}
     note = str(cast.get("cast_note") or "").strip()
@@ -192,12 +249,16 @@ def main() -> int:
     preset_dir.mkdir(parents=True, exist_ok=True)
     index_rows: list[str] = []
     built = 0
+    no_place = 0
 
     for path in files:
         record = yaml.safe_load(path.read_text(encoding="utf-8"))
         if not isinstance(record, dict):
             print(f"  飛ばす（マップでない）: {path}")
             continue
+        if not place_to_english(record):
+            print(f"  ⚠ 場所の英語表記なし（place_en を足すと入ります）: {path.name}")
+            no_place += 1
         rid = str(record.get("id", path.stem))
         engine = str(record.get("engine", "E2"))
         positive, negative, camera = compose(record, style, camera_rules, cast_conf)
@@ -271,13 +332,14 @@ def main() -> int:
         "",
         f"生成日時: {stamp}",
         f"件数: {built}",
+        f"場所英語なし: {no_place}",
         "",
         "| id | title | engine | place |",
         "|---|---|---|---|",
     ] + index_rows + [""]
     (DIST / "INDEX.md").write_text("\n".join(index), encoding="utf-8")
     (DIST / ".gitkeep").write_text("", encoding="utf-8")
-    print(f"完了: {built} 件 → {DIST.relative_to(ROOT)}")
+    print(f"完了: {built} 件 → {DIST.relative_to(ROOT)}（場所英語なし {no_place}）")
     return 0
 
 
